@@ -19,7 +19,7 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, date
+from datetime import datetime
 from collections import deque
 
 import paho.mqtt.client as mqtt
@@ -29,7 +29,10 @@ from PyQt6.QtCore import (
     pyqtSignal,
     QObject,
     QPointF,
+    QRect,
     QRectF,
+    QDate,
+    QTime,
     QSettings,
     QPropertyAnimation,
     QEasingCurve,
@@ -42,11 +45,17 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QBrush,
+    QPdfWriter,
+    QPageSize,
+    QPageLayout,
 )
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QDoubleSpinBox,
+    QDateEdit,
+    QTimeEdit,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -239,11 +248,7 @@ class DatabaseManager:
                 "SELECT DISTINCT date_str FROM telemetry_logs ORDER BY date_str DESC"
             ).fetchall()
             conn.close()
-            dates = [r["date_str"] for r in rows]
-            today_str = date.today().strftime("%Y-%m-%d")
-            if today_str not in dates:
-                dates.insert(0, today_str)
-            return dates
+            return [r["date_str"] for r in rows]
 
     def get_hourly_aggregates(self, date_str: str):
         """Returns 24-hour buckets (0..23) with average values per hour (None if no data)."""
@@ -287,6 +292,21 @@ class DatabaseManager:
                 "count": r["sample_count"],
             }
         return hourly
+
+    def get_telemetry_range(self, start_ts: str, end_ts: str):
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT id, ts_iso, topic, raw_json, temp, humidity, gas_raw, gas_voltage
+                FROM telemetry_logs
+                WHERE ts_iso >= ? AND ts_iso <= ?
+                ORDER BY ts_iso ASC, id ASC
+                """,
+                (start_ts, end_ts),
+            ).fetchall()
+            conn.close()
+        return rows
 
     def get_alerts_and_summary(self, limit: int = 250):
         with self._lock:
@@ -1390,9 +1410,15 @@ class AirMonitorApp(QMainWindow):
         controls = QHBoxLayout()
         lbl = QLabel("Select Recorded Date (SQLite):")
         lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
-        self.date_combo = QComboBox()
-        self.date_combo.setMinimumWidth(180)
-        self.date_combo.currentTextChanged.connect(self._load_selected_date_charts)
+        self.date_edit = QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setDate(QDate.currentDate())
+        self.date_edit.setMaximumDate(QDate.currentDate())
+        self.date_edit.setMinimumWidth(150)
+        self.date_edit.dateChanged.connect(
+            lambda selected: self._load_selected_date_charts(selected.toString("yyyy-MM-dd"))
+        )
 
         refresh_btn = QPushButton("Refresh Recorded Data")
         refresh_btn.setObjectName("PrimaryBtn")
@@ -1402,12 +1428,44 @@ class AirMonitorApp(QMainWindow):
         self.hist_summary_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
 
         controls.addWidget(lbl)
-        controls.addWidget(self.date_combo)
+        controls.addWidget(self.date_edit)
         controls.addWidget(refresh_btn)
         controls.addSpacing(14)
         controls.addWidget(self.hist_summary_lbl)
         controls.addStretch()
         layout.addLayout(controls)
+
+        export_row = QHBoxLayout()
+        export_row.addWidget(QLabel("From:"))
+        self.export_start_date = QDateEdit(QDate.currentDate())
+        self.export_start_date.setCalendarPopup(True)
+        self.export_start_date.setDisplayFormat("yyyy-MM-dd")
+        self.export_start_date.setMaximumDate(QDate.currentDate())
+        self.export_start_time = QTimeEdit()
+        self.export_start_time.setDisplayFormat("HH:mm:ss")
+        self.export_start_time.setTime(QTime(0, 0, 0))
+        export_row.addWidget(self.export_start_date)
+        export_row.addWidget(self.export_start_time)
+        export_row.addWidget(QLabel("To:"))
+        self.export_end_date = QDateEdit(QDate.currentDate())
+        self.export_end_date.setCalendarPopup(True)
+        self.export_end_date.setDisplayFormat("yyyy-MM-dd")
+        self.export_end_date.setMaximumDate(QDate.currentDate())
+        self.export_end_time = QTimeEdit()
+        self.export_end_time.setDisplayFormat("HH:mm:ss")
+        self.export_end_time.setTime(datetime.now().time().replace(microsecond=0))
+        export_row.addWidget(self.export_end_date)
+        export_row.addWidget(self.export_end_time)
+        export_row.addStretch()
+        export_logs_btn = QPushButton("Export Raw Logs PDF")
+        export_logs_btn.setObjectName("PrimaryBtn")
+        export_logs_btn.clicked.connect(self._export_raw_logs_pdf)
+        export_graphs_btn = QPushButton("Export Graphs PDF")
+        export_graphs_btn.setObjectName("PrimaryBtn")
+        export_graphs_btn.clicked.connect(self._export_graphs_pdf)
+        export_row.addWidget(export_logs_btn)
+        export_row.addWidget(export_graphs_btn)
+        layout.addLayout(export_row)
 
         zoom_row = QHBoxLayout()
         zoom_in = QPushButton("Zoom In")
@@ -2083,16 +2141,13 @@ class AirMonitorApp(QMainWindow):
 
     # ---------------- Page 2 & Page 4 SQLite Refresh Helpers ----------------
     def _refresh_history_dates(self):
-        current = self.date_combo.currentText()
         dates = self.db.get_available_dates()
-        self.date_combo.blockSignals(True)
-        self.date_combo.clear()
-        self.date_combo.addItems(dates)
-        if current in dates:
-            self.date_combo.setCurrentText(current)
-        self.date_combo.blockSignals(False)
-        if self.date_combo.count() > 0:
-            self._load_selected_date_charts(self.date_combo.currentText())
+        current = self.date_edit.date().toString("yyyy-MM-dd")
+        selected = current if current in dates else (dates[0] if dates else QDate.currentDate().toString("yyyy-MM-dd"))
+        self.date_edit.blockSignals(True)
+        self.date_edit.setDate(QDate.fromString(selected, "yyyy-MM-dd"))
+        self.date_edit.blockSignals(False)
+        self._load_selected_date_charts(selected)
 
     def _load_selected_date_charts(self, date_str: str):
         if not date_str:
@@ -2126,6 +2181,239 @@ class AirMonitorApp(QMainWindow):
         self._set_kpi_value(self.stats_alerts,
                             f"Total {total} | Warning {warnings} | Danger {dangers}",
                             "#EF4444")
+
+    def _selected_export_interval(self):
+        start = datetime.strptime(
+            f"{self.export_start_date.date().toString('yyyy-MM-dd')} "
+            f"{self.export_start_time.time().toString('HH:mm:ss')}",
+            "%Y-%m-%d %H:%M:%S",
+        )
+        end = datetime.strptime(
+            f"{self.export_end_date.date().toString('yyyy-MM-dd')} "
+            f"{self.export_end_time.time().toString('HH:mm:ss')}",
+            "%Y-%m-%d %H:%M:%S",
+        )
+        if start >= end:
+            QMessageBox.warning(
+                self, "Invalid timeline",
+                "The start date and time must be earlier than the end date and time.",
+            )
+            return None
+        return start, end
+
+    @staticmethod
+    def _ensure_pdf_suffix(path: str):
+        return path if path.lower().endswith(".pdf") else f"{path}.pdf"
+
+    def _export_raw_logs_pdf(self):
+        interval = self._selected_export_interval()
+        if interval is None:
+            return
+        start, end = interval
+        rows = self.db.get_telemetry_range(
+            start.strftime("%Y-%m-%d %H:%M:%S"),
+            end.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        if not rows:
+            QMessageBox.information(self, "No telemetry", "No raw telemetry logs were found in this timeline.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export raw telemetry logs", "air_quality_raw_logs.pdf", "PDF files (*.pdf)"
+        )
+        if not path:
+            return
+        path = self._ensure_pdf_suffix(path)
+        try:
+            writer = QPdfWriter(path)
+            writer.setResolution(96)
+            writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+            writer.setPageOrientation(QPageLayout.Orientation.Portrait)
+            painter = QPainter(writer)
+            if not painter.isActive():
+                raise OSError("Could not initialize the PDF painter.")
+            page_width = writer.width()
+            page_height = writer.height()
+            margin = 42
+            text_width = page_width - 2 * margin
+            title_font = QFont("Sans Serif", 15, QFont.Weight.Bold)
+            body_font = QFont("Sans Serif", 9)
+
+            def draw_header(page_number):
+                painter.setFont(title_font)
+                painter.setPen(QColor("#0F172A"))
+                painter.drawText(margin, 36, "Air Quality Telemetry - Raw Logs")
+                painter.setFont(body_font)
+                painter.drawText(
+                    margin, 56,
+                    f"Timeline: {start:%Y-%m-%d %H:%M:%S} to {end:%Y-%m-%d %H:%M:%S}  |  "
+                    f"Records: {len(rows)}  |  Page {page_number}",
+                )
+                painter.setPen(QColor("#94A3B8"))
+                painter.drawLine(margin, 66, page_width - margin, 66)
+                painter.setPen(QColor("#0F172A"))
+                return 82
+
+            page_number = 1
+            y = draw_header(page_number)
+            painter.setFont(body_font)
+            body_metrics = painter.fontMetrics()
+            flags = Qt.TextFlag.TextWordWrap
+            for record in rows:
+                text = (
+                    f"#{record['id']}  {record['ts_iso']}  [{record['topic']}]\n"
+                    f"{record['raw_json']}"
+                )
+                bounds = body_metrics.boundingRect(
+                    QRect(margin, 0, text_width, page_height),
+                    flags,
+                    text,
+                )
+                height = max(36, bounds.height() + 10)
+                if y + height > page_height - margin:
+                    writer.newPage()
+                    page_number += 1
+                    y = draw_header(page_number)
+                    painter.setFont(body_font)
+                painter.drawText(
+                    QRect(margin, y, text_width, height),
+                    flags,
+                    text,
+                )
+                y += height + 5
+                painter.setPen(QColor("#CBD5E1"))
+                painter.drawLine(margin, y - 2, page_width - margin, y - 2)
+                painter.setPen(QColor("#0F172A"))
+            painter.end()
+        except (OSError, RuntimeError, ValueError) as exc:
+            QMessageBox.critical(self, "PDF export failed", str(exc))
+            return
+        QMessageBox.information(self, "Export complete", f"Raw logs exported to:\n{path}")
+
+    @staticmethod
+    def _draw_pdf_series(painter, rect, title, unit, rows, key, color, start, end):
+        painter.save()
+        painter.setClipRect(rect)
+        painter.setPen(QColor("#0F172A"))
+        painter.setFont(QFont("Sans Serif", 11, QFont.Weight.Bold))
+        painter.drawText(QRectF(rect.left(), rect.top(), rect.width(), 22),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        plot = QRectF(rect.left() + 58, rect.top() + 28,
+                      rect.width() - 72, rect.height() - 62)
+        painter.setPen(QPen(QColor("#CBD5E1"), 1))
+        painter.drawRect(plot)
+        valid = []
+        for row in rows:
+            value = row[key]
+            if value is not None:
+                timestamp = datetime.strptime(row["ts_iso"], "%Y-%m-%d %H:%M:%S")
+                valid.append((timestamp, float(value)))
+        if not valid:
+            painter.setPen(QColor("#64748B"))
+            painter.setFont(QFont("Sans Serif", 10))
+            painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, "No values available")
+            painter.restore()
+            return
+
+        low = min(value for _, value in valid)
+        high = max(value for _, value in valid)
+        if math.isclose(low, high):
+            padding = max(abs(low) * 0.05, 0.5)
+        else:
+            padding = (high - low) * 0.12
+        low -= padding
+        high += padding
+        duration = max((end - start).total_seconds(), 1.0)
+        for tick in range(5):
+            fraction = tick / 4
+            y = plot.bottom() - fraction * plot.height()
+            value = low + fraction * (high - low)
+            painter.setPen(QPen(QColor("#E2E8F0"), 1))
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor("#475569"))
+            painter.setFont(QFont("Sans Serif", 8))
+            painter.drawText(QRectF(rect.left(), y - 9, 52, 18),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             f"{value:.2f}{unit}")
+
+        path = QPainterPath()
+        for idx, (timestamp, value) in enumerate(valid):
+            x = plot.left() + (timestamp - start).total_seconds() / duration * plot.width()
+            y = plot.bottom() - (value - low) / (high - low) * plot.height()
+            if idx == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        painter.setPen(QPen(QColor(color), 1.8))
+        painter.drawPath(path)
+        for timestamp, value in (valid[0], valid[-1]):
+            x = plot.left() + (timestamp - start).total_seconds() / duration * plot.width()
+            y = plot.bottom() - (value - low) / (high - low) * plot.height()
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(QPointF(x, y), 3.2, 3.2)
+        painter.setPen(QColor("#475569"))
+        painter.setFont(QFont("Sans Serif", 8))
+        painter.drawText(QRectF(plot.left(), plot.bottom() + 4, 150, 16),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         start.strftime("%Y-%m-%d %H:%M:%S"))
+        painter.drawText(QRectF(plot.right() - 150, plot.bottom() + 4, 150, 16),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         end.strftime("%Y-%m-%d %H:%M:%S"))
+        painter.restore()
+
+    def _export_graphs_pdf(self):
+        interval = self._selected_export_interval()
+        if interval is None:
+            return
+        start, end = interval
+        rows = self.db.get_telemetry_range(
+            start.strftime("%Y-%m-%d %H:%M:%S"),
+            end.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        if not rows:
+            QMessageBox.information(self, "No telemetry", "No graph data was found in this timeline.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export timeline graphs", "air_quality_graphs.pdf", "PDF files (*.pdf)"
+        )
+        if not path:
+            return
+        path = self._ensure_pdf_suffix(path)
+        try:
+            writer = QPdfWriter(path)
+            writer.setResolution(96)
+            writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+            writer.setPageOrientation(QPageLayout.Orientation.Landscape)
+            painter = QPainter(writer)
+            if not painter.isActive():
+                raise OSError("Could not initialize the PDF painter.")
+            width, height = writer.width(), writer.height()
+            margin = 34
+            painter.setPen(QColor("#0F172A"))
+            painter.setFont(QFont("Sans Serif", 15, QFont.Weight.Bold))
+            painter.drawText(margin, 28, "Air Quality Telemetry - Timeline Graphs")
+            painter.setFont(QFont("Sans Serif", 9))
+            painter.drawText(
+                margin, 46,
+                f"{start:%Y-%m-%d %H:%M:%S} to {end:%Y-%m-%d %H:%M:%S}  |  "
+                f"{len(rows)} telemetry samples",
+            )
+            top = 58
+            gap = 12
+            panel_height = (height - top - margin - 2 * gap) / 3
+            panels = (
+                ("Temperature", "°C", "temp", "#F97316"),
+                ("Humidity", "%", "humidity", "#10B981"),
+                ("Gas Voltage", " V", "gas_voltage", "#0284C7"),
+            )
+            for index, (title, unit, key, color) in enumerate(panels):
+                panel = QRectF(margin, top + index * (panel_height + gap),
+                               width - 2 * margin, panel_height)
+                self._draw_pdf_series(painter, panel, title, unit, rows, key, color, start, end)
+            painter.end()
+        except (OSError, RuntimeError, ValueError) as exc:
+            QMessageBox.critical(self, "PDF export failed", str(exc))
+            return
+        QMessageBox.information(self, "Export complete", f"Timeline graphs exported to:\n{path}")
 
     def _refresh_alerts_page(self):
         summary_rows, alert_rows = self.db.get_alerts_and_summary(limit=250)
