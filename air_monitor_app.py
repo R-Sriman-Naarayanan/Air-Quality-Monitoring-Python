@@ -1,0 +1,2190 @@
+#!/usr/bin/env python3
+"""
+Air Quality & Environmental Telemetry Monitor (PyQt6 + MQTT + SQLite)
+- Page 1: Real-time Windows Task Manager-style rolling line charts with shaded fill,
+          dynamic Y-axis auto-zoom (minimum ceiling + smooth spike headroom/recovery),
+          and live offline status handling.
+- Page 2: Historical daily analysis from SQLite with date dropdown and 3 hourly charts
+          (MQ-135 Gas, Temperature, Humidity divided by hour 00..23).
+- Page 3: Direct terminal-style live MQTT & system log viewer for verification.
+- Page 4: Threshold Violation / Alert Log (Warning & Danger events stored in SQLite)
+          with top summary KPI cards.
+- Global Hamburger Menu Drawer: Edit reference baselines & thresholds (default MQ-135
+          clean-air baseline = 1.13 V / 3.30 V, raw ~1402) with Reset to Defaults.
+"""
+
+import json
+import math
+import sqlite3
+import sys
+import threading
+import time
+from datetime import datetime, date
+from collections import deque
+
+import paho.mqtt.client as mqtt
+from PyQt6.QtCore import (
+    Qt,
+    QTimer,
+    pyqtSignal,
+    QObject,
+    QPointF,
+    QRectF,
+    QSettings,
+    QPropertyAnimation,
+    QEasingCurve,
+)
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QBrush,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+# ==============================================================================
+# Configuration & Default Reference Baselines
+# ==============================================================================
+MQTT_BROKER = "127.0.0.1"
+MQTT_PORT = 1883
+TOPIC_TELEMETRY = "lab/air/telemetry"
+TOPIC_STATUS = "lab/air/status"
+DB_PATH = "air_monitor_telemetry.db"
+
+DEFAULT_BASELINES = {
+    "gas_baseline_v": 1.13,      # User's calibrated clean-air baseline (1.13V / 3.3V)
+    "gas_warn_delta_v": 0.45,    # Warning threshold = baseline + 0.45V (1.58V)
+    "gas_danger_delta_v": 1.00,  # Danger threshold = baseline + 1.00V (2.13V)
+    "temp_baseline_c": 26.0,     # Nominal indoor temperature baseline
+    "temp_warn_c": 32.0,         # High temperature warning
+    "temp_danger_c": 38.0,       # High temperature danger
+    "hum_baseline_pct": 55.0,    # Nominal indoor humidity baseline
+    "hum_warn_pct": 75.0,        # High humidity warning
+    "hum_danger_pct": 85.0,      # High humidity danger
+}
+
+OFFLINE_TIMEOUT_SEC = 7.0  # Marks device offline if no packet received in 7s
+
+
+# ==============================================================================
+# Thread-Safe SQLite Storage Manager
+# ==============================================================================
+class DatabaseManager:
+    def __init__(self, db_path: str = DB_PATH):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        with self._lock:
+            conn = self._connect()
+            cur = conn.cursor()
+            # Table 1: Every incoming MQTT JSON payload
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_iso TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    hour_int INTEGER NOT NULL,
+                    topic TEXT NOT NULL,
+                    raw_json TEXT NOT NULL,
+                    temp REAL,
+                    humidity REAL,
+                    gas_raw INTEGER,
+                    gas_voltage REAL
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_date ON telemetry_logs(date_str)"
+            )
+
+            # Table 2: Threshold crossings (Warning & Danger events)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS threshold_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_iso TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    sensor TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    threshold REAL NOT NULL,
+                    unit TEXT NOT NULL,
+                    message TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alerts_ts ON threshold_alerts(ts_iso DESC)"
+            )
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS environmental_incidents (
+                    incident_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    start_ts TEXT NOT NULL,
+                    end_ts TEXT,
+                    severity TEXT NOT NULL,
+                    participating_sensors TEXT NOT NULL,
+                    description TEXT
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_incidents_start ON environmental_incidents(start_ts DESC)"
+            )
+            conn.commit()
+            conn.close()
+
+    def insert_telemetry(
+        self,
+        ts: datetime,
+        topic: str,
+        raw_json: str,
+        temp,
+        humidity,
+        gas_raw,
+        gas_voltage,
+    ):
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT INTO telemetry_logs
+                (ts_iso, date_str, hour_int, topic, raw_json, temp, humidity, gas_raw, gas_voltage)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    ts.strftime("%Y-%m-%d"),
+                    ts.hour,
+                    topic,
+                    raw_json,
+                    temp,
+                    humidity,
+                    gas_raw,
+                    gas_voltage,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+    def insert_alert(
+        self,
+        ts: datetime,
+        sensor: str,
+        severity: str,
+        value: float,
+        threshold: float,
+        unit: str,
+        message: str,
+    ):
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT INTO threshold_alerts
+                (ts_iso, date_str, sensor, severity, value, threshold, unit, message)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    ts.strftime("%Y-%m-%d"),
+                    sensor,
+                    severity,
+                    round(value, 3),
+                    round(threshold, 3),
+                    unit,
+                    message,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+    def get_available_dates(self):
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT DISTINCT date_str FROM telemetry_logs ORDER BY date_str DESC"
+            ).fetchall()
+            conn.close()
+            dates = [r["date_str"] for r in rows]
+            today_str = date.today().strftime("%Y-%m-%d")
+            if today_str not in dates:
+                dates.insert(0, today_str)
+            return dates
+
+    def get_hourly_aggregates(self, date_str: str):
+        """Returns 24-hour buckets (0..23) with average values per hour (None if no data)."""
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT
+                    hour_int,
+                    AVG(gas_voltage) AS avg_gas_v,
+                    MAX(gas_voltage) AS max_gas_v,
+                    AVG(temp) AS avg_temp,
+                    AVG(humidity) AS avg_hum,
+                    COUNT(*) AS sample_count
+                FROM telemetry_logs
+                WHERE date_str = ?
+                GROUP BY hour_int
+                ORDER BY hour_int ASC
+                """,
+                (date_str,),
+            ).fetchall()
+            conn.close()
+
+        hourly = {
+            h: {
+                "avg_gas_v": None,
+                "max_gas_v": None,
+                "avg_temp": None,
+                "avg_hum": None,
+                "count": 0,
+            }
+            for h in range(24)
+        }
+        for r in rows:
+            h = int(r["hour_int"])
+            hourly[h] = {
+                "avg_gas_v": r["avg_gas_v"],
+                "max_gas_v": r["max_gas_v"],
+                "avg_temp": r["avg_temp"],
+                "avg_hum": r["avg_hum"],
+                "count": r["sample_count"],
+            }
+        return hourly
+
+    def get_alerts_and_summary(self, limit: int = 250):
+        with self._lock:
+            conn = self._connect()
+            summary_rows = conn.execute(
+                """
+                SELECT sensor, severity, COUNT(*) AS cnt
+                FROM threshold_alerts
+                GROUP BY sensor, severity
+                """
+            ).fetchall()
+            alert_rows = conn.execute(
+                """
+                SELECT ts_iso, sensor, severity, value, threshold, unit, message
+                FROM threshold_alerts
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            conn.close()
+        return summary_rows, alert_rows
+
+    def get_statistics(self, date_str: str):
+        with self._lock:
+            conn = self._connect()
+            telemetry = conn.execute(
+                """
+                SELECT
+                    AVG(temp) AS temp_avg, MIN(temp) AS temp_min, MAX(temp) AS temp_max,
+                    AVG(humidity) AS hum_avg, MIN(humidity) AS hum_min, MAX(humidity) AS hum_max,
+                    AVG(gas_voltage) AS gas_avg, MIN(gas_voltage) AS gas_min,
+                    MAX(gas_voltage) AS gas_max
+                FROM telemetry_logs
+                WHERE date_str = ?
+                """,
+                (date_str,),
+            ).fetchone()
+            alerts = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END) AS warnings,
+                    SUM(CASE WHEN severity = 'DANGER' THEN 1 ELSE 0 END) AS dangers
+                FROM threshold_alerts
+                WHERE date_str = ?
+                """,
+                (date_str,),
+            ).fetchone()
+            conn.close()
+        return telemetry, alerts
+
+    def insert_incident(self, ts: datetime, severity: str, sensors: list, description: str):
+        with self._lock:
+            conn = self._connect()
+            cursor = conn.execute(
+                """
+                INSERT INTO environmental_incidents
+                (start_ts, severity, participating_sensors, description)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ts.strftime("%Y-%m-%d %H:%M:%S"), severity,
+                 ", ".join(sensors), description),
+            )
+            conn.commit()
+            incident_id = cursor.lastrowid
+            conn.close()
+        return incident_id
+
+    def close_latest_incident(self, ts: datetime):
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                UPDATE environmental_incidents
+                SET end_ts = ?
+                WHERE end_ts IS NULL
+                """,
+                (ts.strftime("%Y-%m-%d %H:%M:%S"),),
+            )
+            conn.commit()
+            conn.close()
+
+
+# ==============================================================================
+# MQTT Worker Bridge (Background Thread -> Qt Signals)
+# ==============================================================================
+class MqttBridge(QObject):
+    telemetry_received = pyqtSignal(dict, str, str)  # parsed_dict, raw_str, ts_str
+    status_changed = pyqtSignal(bool, str)           # is_online, status_text
+    log_line = pyqtSignal(str)                       # terminal formatted log
+
+    def __init__(self, broker: str = MQTT_BROKER, port: int = MQTT_PORT):
+        super().__init__()
+        self.broker = broker
+        self.port = port
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self._running = False
+
+    def start(self):
+        self._running = True
+        thread = threading.Thread(target=self._run_loop, daemon=True)
+        thread.start()
+
+    def stop(self):
+        self._running = False
+        try:
+            self.client.disconnect()
+        except Exception:
+            pass
+
+    def _run_loop(self):
+        while self._running:
+            try:
+                self.log_line.emit(
+                    f"[{self._now()}] [MQTT] Connecting to broker {self.broker}:{self.port}..."
+                )
+                self.client.connect(self.broker, self.port, keepalive=30)
+                self.client.loop_forever()
+            except Exception as exc:
+                self.status_changed.emit(False, f"Broker unreachable ({exc})")
+                self.log_line.emit(
+                    f"[{self._now()}] [ERROR] MQTT connection error: {exc}. Retrying in 3s..."
+                )
+                time.sleep(3)
+
+    @staticmethod
+    def _now():
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _on_connect(self, client, userdata, flags, reason_code, properties=None):
+        if reason_code == 0:
+            self.log_line.emit(
+                f"[{self._now()}] [MQTT] Connected! Subscribing to '{TOPIC_TELEMETRY}' and '{TOPIC_STATUS}'"
+            )
+            client.subscribe([(TOPIC_TELEMETRY, 1), (TOPIC_STATUS, 1)])
+        else:
+            self.log_line.emit(
+                f"[{self._now()}] [MQTT] Connection refused (code={reason_code})"
+            )
+
+    def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties=None):
+        self.status_changed.emit(False, "Disconnected from broker")
+        self.log_line.emit(
+            f"[{self._now()}] [MQTT] Disconnected from broker (rc={reason_code})"
+        )
+
+    def _on_message(self, client, userdata, msg):
+        ts_str = self._now()
+        topic = msg.topic
+        raw_str = msg.payload.decode("utf-8", errors="replace").strip()
+        self.log_line.emit(f"[{ts_str}] {topic} -> {raw_str}")
+
+        if topic == TOPIC_STATUS:
+            lower = raw_str.lower()
+            if lower == "online":
+                self.status_changed.emit(True, "ONLINE (LWT Active)")
+            elif lower == "offline":
+                self.status_changed.emit(False, "OFFLINE (LWT Triggered)")
+            return
+
+        if topic == TOPIC_TELEMETRY:
+            parsed = self._safe_parse_json(raw_str)
+            if parsed is not None:
+                self.telemetry_received.emit(parsed, raw_str, ts_str)
+            else:
+                self.log_line.emit(
+                    f"[{ts_str}] [WARN] Malformed JSON payload ignored: {raw_str}"
+                )
+
+    @staticmethod
+    def _safe_parse_json(raw_str: str):
+        try:
+            # Handle literal NaN / null tokens gracefully
+            sanitized = (
+                raw_str.replace(":nan", ":null")
+                .replace(":NaN", ":null")
+                .replace(": nan", ": null")
+                .replace(": NaN", ": null")
+            )
+            data = json.loads(sanitized)
+            if not isinstance(data, dict):
+                return None
+
+            def clean_num(val):
+                if val is None or isinstance(val, bool):
+                    return None
+                try:
+                    f = float(val)
+                    if math.isnan(f) or math.isinf(f):
+                        return None
+                    return f
+                except (ValueError, TypeError):
+                    return None
+
+            temp = clean_num(data.get("temp"))
+            humidity = clean_num(data.get("humidity"))
+            gas_raw_f = clean_num(data.get("gas_raw"))
+            gas_raw = int(round(gas_raw_f)) if gas_raw_f is not None else None
+            gas_voltage = clean_num(data.get("gas_voltage"))
+
+            # Derive voltage from gas_raw if gas_voltage was null/missing
+            if gas_voltage is None and gas_raw is not None:
+                gas_voltage = round((gas_raw / 4095.0) * 3.3, 3)
+
+            return {
+                "temp": temp,
+                "humidity": humidity,
+                "gas_raw": gas_raw,
+                "gas_voltage": gas_voltage,
+            }
+        except Exception:
+            return None
+
+
+# ==============================================================================
+# Custom Widget 1: Task Manager-Style Dynamic Auto-Scaling Rolling Graph
+# ==============================================================================
+class TaskManagerChart(QWidget):
+    """
+    Windows Task Manager-style rolling time-series line graph with:
+    - Shaded gradient fill beneath the curve
+    - Dynamic Y-axis auto-scaling:
+        * Zooms in around subtle fluctuations (respecting `min_span` so noise isn't over-amplified)
+        * Zooms out immediately with headroom when large spikes arrive
+        * Smooth exponential recovery as spikes scroll out of the window
+    - Clean handling of None/null gaps and an OFFLINE overlay badge when disconnected
+    """
+
+    def __init__(
+        self,
+        title: str,
+        unit: str,
+        accent_hex: str,
+        hard_min: float,
+        hard_max: float,
+        min_span: float,
+        max_points: int = 90,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.title = title
+        self.unit = unit
+        self.accent = QColor(accent_hex)
+        self.hard_min = hard_min
+        self.hard_max = hard_max
+        self.min_span = min_span
+        self.max_points = max_points
+
+        self.data = deque([None] * max_points, maxlen=max_points)
+        self.baseline_val = None
+        self.warn_val = None
+        self.danger_val = None
+
+        self.is_online = False
+        self.current_val = None
+
+        # Dynamic Y-axis state (smoothed)
+        self.disp_y_min = hard_min
+        self.disp_y_max = hard_min + min_span
+        self._hover_pos = None
+        self._plot_rect = None
+        self.setMouseTracking(True)
+
+        self.setMinimumHeight(195)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_thresholds(self, baseline: float, warn: float, danger: float):
+        self.baseline_val = baseline
+        self.warn_val = warn
+        self.danger_val = danger
+        self.update()
+
+    def set_online(self, online: bool):
+        self.is_online = online
+        if not online:
+            self.current_val = None
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._plot_rect and self._plot_rect.contains(pos):
+            self._hover_pos = pos
+        else:
+            self._hover_pos = None
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover_pos = None
+        self.update()
+
+    def push_value(self, val):
+        self.data.append(val)
+        if val is not None:
+            self.current_val = val
+        self._update_dynamic_scale()
+        self.update()
+
+    def _update_dynamic_scale(self):
+        valid = [v for v in self.data if v is not None]
+        if not valid:
+            target_min = self.hard_min
+            target_max = min(self.hard_max, self.hard_min + self.min_span)
+        else:
+            v_min = min(valid)
+            v_max = max(valid)
+            spread = v_max - v_min
+
+            if spread < self.min_span:
+                # Zoom in around the signal center while enforcing minimum ceiling/span
+                center = 0.5 * (v_min + v_max)
+                half = 0.5 * self.min_span
+                target_min = center - half
+                target_max = center + half
+                if target_min < self.hard_min:
+                    target_min = self.hard_min
+                    target_max = min(self.hard_max, self.hard_min + self.min_span)
+                if target_max > self.hard_max:
+                    target_max = self.hard_max
+                    target_min = max(self.hard_min, self.hard_max - self.min_span)
+            else:
+                # Spike occurred: zoom out with 18% top headroom and 10% bottom padding
+                pad_top = spread * 0.18
+                pad_bot = spread * 0.10
+                target_min = max(self.hard_min, v_min - pad_bot)
+                target_max = min(self.hard_max, v_max + pad_top)
+                if (target_max - target_min) < self.min_span:
+                    target_max = min(self.hard_max, target_min + self.min_span)
+
+        # Fast expansion on spikes, smooth gradual recovery on decay
+        if target_max > self.disp_y_max:
+            self.disp_y_max += (target_max - self.disp_y_max) * 0.65
+        else:
+            self.disp_y_max += (target_max - self.disp_y_max) * 0.14
+
+        if target_min < self.disp_y_min:
+            self.disp_y_min += (target_min - self.disp_y_min) * 0.65
+        else:
+            self.disp_y_min += (target_min - self.disp_y_min) * 0.14
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = self.width()
+        h = self.height()
+
+        # Card background
+        card_rect = QRectF(0.5, 0.5, w - 1, h - 1)
+        painter.setPen(QPen(QColor("#2A3447"), 1.2))
+        painter.setBrush(QColor("#141B29"))
+        painter.drawRoundedRect(card_rect, 10, 10)
+
+        # Header area
+        header_h = 38
+        painter.setPen(QColor("#E2E8F0"))
+        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        painter.drawText(16, 25, self.title)
+
+        # Current reading / Offline status pill on top right
+        if not self.is_online:
+            status_text = "OFFLINE"
+            status_color = QColor("#EF4444")
+        elif self.current_val is None:
+            status_text = "NO DATA (NULL)"
+            status_color = QColor("#F59E0B")
+        else:
+            status_text = f"{self.current_val:.2f} {self.unit}"
+            status_color = self.accent
+            if self.danger_val is not None and self.current_val >= self.danger_val:
+                status_color = QColor("#EF4444")
+            elif self.warn_val is not None and self.current_val >= self.warn_val:
+                status_color = QColor("#F59E0B")
+
+        painter.setPen(status_color)
+        painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        painter.drawText(
+            QRectF(w - 220, 6, 204, 28),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            status_text,
+        )
+
+        # Plot area bounds
+        left_pad = 54
+        right_pad = 16
+        top_pad = header_h + 6
+        bot_pad = 24
+        plot_w = max(10, w - left_pad - right_pad)
+        plot_h = max(10, h - top_pad - bot_pad)
+        plot_rect = QRectF(left_pad, top_pad, plot_w, plot_h)
+        self._plot_rect = plot_rect
+
+        # Plot frame & gridlines (Task Manager style)
+        painter.setPen(QPen(QColor("#232D42"), 1))
+        painter.setBrush(QColor("#0E1420"))
+        painter.drawRect(plot_rect)
+
+        y_min = self.disp_y_min
+        y_max = max(y_min + 1e-4, self.disp_y_max)
+
+        def val_to_y(v):
+            ratio = (v - y_min) / (y_max - y_min)
+            ratio = max(0.0, min(1.0, ratio))
+            return plot_rect.bottom() - ratio * plot_rect.height()
+
+        # Horizontal grid lines (4 intervals) + Y-axis labels
+        grid_pen = QPen(QColor("#1E293B"), 1, Qt.PenStyle.SolidLine)
+        painter.setFont(QFont("Consolas", 8))
+        for i in range(5):
+            frac = i / 4.0
+            y_pos = plot_rect.bottom() - frac * plot_rect.height()
+            painter.setPen(grid_pen)
+            painter.drawLine(
+                QPointF(plot_rect.left(), y_pos), QPointF(plot_rect.right(), y_pos)
+            )
+            tick_val = y_min + frac * (y_max - y_min)
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRectF(4, y_pos - 8, left_pad - 10, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{tick_val:.2f}",
+            )
+
+        # Vertical grid lines (6 intervals)
+        for i in range(1, 6):
+            x_pos = plot_rect.left() + (i / 6.0) * plot_rect.width()
+            painter.setPen(grid_pen)
+            painter.drawLine(
+                QPointF(x_pos, plot_rect.top()), QPointF(x_pos, plot_rect.bottom())
+            )
+
+        # Draw reference baseline & warning dashed lines if inside current Y range
+        if self.baseline_val is not None and y_min <= self.baseline_val <= y_max:
+            by = val_to_y(self.baseline_val)
+            painter.setPen(QPen(QColor("#38BDF8"), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(plot_rect.left(), by), QPointF(plot_rect.right(), by))
+
+        if self.warn_val is not None and y_min <= self.warn_val <= y_max:
+            wy = val_to_y(self.warn_val)
+            painter.setPen(QPen(QColor("#F59E0B"), 1, Qt.PenStyle.DotLine))
+            painter.drawLine(QPointF(plot_rect.left(), wy), QPointF(plot_rect.right(), wy))
+
+        # Plot contiguous non-null segments with Task Manager gradient fill
+        n = len(self.data)
+        step_x = plot_rect.width() / max(1, n - 1)
+
+        segments = []
+        current_seg = []
+        for idx, val in enumerate(self.data):
+            if val is None:
+                if current_seg:
+                    segments.append(current_seg)
+                    current_seg = []
+            else:
+                x = plot_rect.left() + idx * step_x
+                y = val_to_y(val)
+                current_seg.append(QPointF(x, y))
+        if current_seg:
+            segments.append(current_seg)
+
+        grad = QLinearGradient(0, plot_rect.top(), 0, plot_rect.bottom())
+        top_fill = QColor(self.accent)
+        top_fill.setAlpha(95)
+        bot_fill = QColor(self.accent)
+        bot_fill.setAlpha(12)
+        grad.setColorAt(0.0, top_fill)
+        grad.setColorAt(1.0, bot_fill)
+
+        line_pen = QPen(self.accent, 2.0)
+
+        for seg in segments:
+            if len(seg) >= 2:
+                fill_path = QPainterPath()
+                fill_path.moveTo(seg[0].x(), plot_rect.bottom())
+                for pt in seg:
+                    fill_path.lineTo(pt)
+                fill_path.lineTo(seg[-1].x(), plot_rect.bottom())
+                fill_path.closeSubpath()
+                painter.fillPath(fill_path, QBrush(grad))
+
+                line_path = QPainterPath()
+                line_path.moveTo(seg[0])
+                for pt in seg[1:]:
+                    line_path.lineTo(pt)
+                painter.setPen(line_pen)
+                painter.drawPath(line_path)
+            elif len(seg) == 1:
+                painter.setPen(QPen(self.accent, 4))
+                painter.drawPoint(seg[0])
+
+        # Footer scale span readout
+        painter.setPen(QColor("#64748B"))
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.drawText(
+            QRectF(plot_rect.left(), plot_rect.bottom() + 2, plot_rect.width(), 18),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"Dynamic Window: {y_min:.2f} – {y_max:.2f} {self.unit}  |  Rolling {self.max_points} samples",
+        )
+
+        if self._hover_pos is not None:
+            step_x = plot_rect.width() / max(1, len(self.data) - 1)
+            index = round((self._hover_pos.x() - plot_rect.left()) / step_x)
+            index = max(0, min(len(self.data) - 1, index))
+            value = list(self.data)[index]
+            x = plot_rect.left() + index * step_x
+            painter.setPen(QPen(QColor("#CBD5E1"), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(x, plot_rect.top()), QPointF(x, plot_rect.bottom()))
+            painter.drawLine(QPointF(plot_rect.left(), self._hover_pos.y()),
+                             QPointF(plot_rect.right(), self._hover_pos.y()))
+            if value is not None:
+                y = val_to_y(value)
+                painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+                painter.setBrush(self.accent)
+                painter.drawEllipse(QPointF(x, y), 4.5, 4.5)
+                tooltip = f"Index: {index}  |  Value: {value:.2f}{self.unit}"
+                metrics = painter.fontMetrics()
+                tw = metrics.horizontalAdvance(tooltip) + 16
+                tx = min(plot_rect.right() - tw, max(plot_rect.left(), x + 8))
+                ty = min(plot_rect.bottom() - 28, max(plot_rect.top(), y - 34))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#020617"))
+                painter.drawRoundedRect(QRectF(tx, ty, tw, 24), 5, 5)
+                painter.setPen(QColor("#F8FAFC"))
+                painter.drawText(QRectF(tx + 8, ty, tw - 16, 24),
+                                 Qt.AlignmentFlag.AlignCenter, tooltip)
+
+        # Offline Banner Overlay
+        if not self.is_online:
+            overlay = QColor(15, 23, 42, 165)
+            painter.fillRect(plot_rect, overlay)
+            painter.setPen(QColor("#FCA5A5"))
+            painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+            painter.drawText(
+                plot_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                "DEVICE OFFLINE — Waiting for MQTT Telemetry...",
+            )
+
+
+# ==============================================================================
+# Custom Widget 2: Hourly Historical Chart (Bar or Line across 00..23 Hours)
+# ==============================================================================
+class HourlyHistoryChart(QWidget):
+    """
+    Displays 24 hourly buckets (00:00 to 23:00) from SQLite recorded data.
+    Supports 'line' (with shaded area) or 'bar' mode.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        unit: str,
+        accent_hex: str,
+        mode: str = "line",
+        hard_min: float = 0.0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.title = title
+        self.unit = unit
+        self.accent = QColor(accent_hex)
+        self.mode = mode  # "line" or "bar"
+        self.hard_min = hard_min
+        self.hourly_values = [None] * 24
+        self.view_start = 0.0
+        self.view_end = 24.0
+        self._hover_pos = None
+        self._plot_rect = None
+        self._drag_pos = None
+        self.setMouseTracking(True)
+        self.setMinimumHeight(200)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_hourly_values(self, values_24):
+        self.hourly_values = values_24
+        self.reset_zoom()
+        self.update()
+
+    def reset_zoom(self):
+        self.view_start = 0.0
+        self.view_end = 24.0
+        self.update()
+
+    def wheelEvent(self, event):
+        span = max(2.0, self.view_end - self.view_start)
+        factor = 0.8 if event.angleDelta().y() > 0 else 1.25
+        new_span = max(2.0, min(24.0, span * factor))
+        center = (self.view_start + self.view_end) / 2.0
+        self.view_start = max(0.0, center - new_span / 2.0)
+        self.view_end = min(24.0, self.view_start + new_span)
+        if self.view_end == 24.0:
+            self.view_start = max(0.0, 24.0 - new_span)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.position()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._plot_rect and self._plot_rect.contains(pos):
+            self._hover_pos = pos
+            if self._drag_pos is not None:
+                delta = pos.x() - self._drag_pos.x()
+                span = self.view_end - self.view_start
+                if self._plot_rect.width() > 0:
+                    shift = -delta / self._plot_rect.width() * span
+                    lo = max(0.0, min(24.0 - span, self.view_start + shift))
+                    self.view_start = lo
+                    self.view_end = lo + span
+                self._drag_pos = pos
+        else:
+            self._hover_pos = None
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+
+    def leaveEvent(self, event):
+        self._hover_pos = None
+        self._drag_pos = None
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = self.width()
+        h = self.height()
+
+        painter.setPen(QPen(QColor("#2A3447"), 1.2))
+        painter.setBrush(QColor("#141B29"))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
+
+        painter.setPen(QColor("#E2E8F0"))
+        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        painter.drawText(16, 24, self.title)
+
+        left_pad = 54
+        right_pad = 16
+        top_pad = 36
+        bot_pad = 28
+        plot_rect = QRectF(
+            left_pad, top_pad, max(10, w - left_pad - right_pad), max(10, h - top_pad - bot_pad)
+        )
+        self._plot_rect = plot_rect
+
+        painter.setPen(QPen(QColor("#232D42"), 1))
+        painter.setBrush(QColor("#0E1420"))
+        painter.drawRect(plot_rect)
+
+        valid = [v for v in self.hourly_values if v is not None]
+        if not valid:
+            painter.setPen(QColor("#64748B"))
+            painter.setFont(QFont("Segoe UI", 10))
+            painter.drawText(
+                plot_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                "No SQLite telemetry recorded for selected date",
+            )
+            return
+
+        v_min = min(self.hard_min, min(valid)) if self.mode == "bar" else min(valid)
+        v_max = max(valid)
+        if math.isclose(v_min, v_max):
+            v_max = v_min + 1.0
+        else:
+            pad = (v_max - v_min) * 0.15
+            v_max += pad
+            if self.mode == "line":
+                v_min = max(self.hard_min, v_min - pad)
+
+        # Horizontal grid + Y labels
+        painter.setFont(QFont("Consolas", 8))
+        for i in range(5):
+            frac = i / 4.0
+            y_pos = plot_rect.bottom() - frac * plot_rect.height()
+            painter.setPen(QPen(QColor("#1E293B"), 1))
+            painter.drawLine(QPointF(plot_rect.left(), y_pos), QPointF(plot_rect.right(), y_pos))
+            val = v_min + frac * (v_max - v_min)
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRectF(4, y_pos - 8, left_pad - 10, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{val:.2f}",
+            )
+
+        # X-axis hour labels (00..23)
+        visible_span = max(2.0, self.view_end - self.view_start)
+        slot_w = plot_rect.width() / visible_span
+        for hr in range(24):
+            if hr < self.view_start or hr >= self.view_end:
+                continue
+            cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
+            if hr % 2 == 0 or w > 950:
+                painter.setPen(QColor("#94A3B8"))
+                painter.drawText(
+                    QRectF(cx - 14, plot_rect.bottom() + 4, 28, 18),
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"{hr:02d}h",
+                )
+
+        def val_to_y(v):
+            ratio = (v - v_min) / (v_max - v_min)
+            return plot_rect.bottom() - max(0.0, min(1.0, ratio)) * plot_rect.height()
+
+        if self.mode == "bar":
+            bar_w = max(4.0, slot_w * 0.62)
+            for hr, val in enumerate(self.hourly_values):
+                if val is None or hr < self.view_start or hr >= self.view_end:
+                    continue
+                cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
+                top_y = val_to_y(val)
+                bar_rect = QRectF(
+                    cx - bar_w / 2.0,
+                    top_y,
+                    bar_w,
+                    max(2.0, plot_rect.bottom() - top_y),
+                )
+                grad = QLinearGradient(0, bar_rect.top(), 0, bar_rect.bottom())
+                c1 = QColor(self.accent)
+                c1.setAlpha(230)
+                c2 = QColor(self.accent)
+                c2.setAlpha(110)
+                grad.setColorAt(0.0, c1)
+                grad.setColorAt(1.0, c2)
+                painter.setPen(QPen(self.accent, 1))
+                painter.setBrush(QBrush(grad))
+                painter.drawRoundedRect(bar_rect, 3, 3)
+
+                # Value label on top of bar if wide enough
+                if slot_w >= 26:
+                    painter.setPen(QColor("#E2E8F0"))
+                    painter.setFont(QFont("Consolas", 7))
+                    painter.drawText(
+                        QRectF(cx - 18, top_y - 14, 36, 12),
+                        Qt.AlignmentFlag.AlignCenter,
+                        f"{val:.1f}",
+                    )
+        else:
+            # Line + shaded area across available hours
+            pts = []
+            for hr, val in enumerate(self.hourly_values):
+                if val is not None and self.view_start <= hr < self.view_end:
+                    cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
+                    pts.append(QPointF(cx, val_to_y(val)))
+
+            if len(pts) >= 2:
+                fill_path = QPainterPath()
+                fill_path.moveTo(pts[0].x(), plot_rect.bottom())
+                for pt in pts:
+                    fill_path.lineTo(pt)
+                fill_path.lineTo(pts[-1].x(), plot_rect.bottom())
+                fill_path.closeSubpath()
+
+                grad = QLinearGradient(0, plot_rect.top(), 0, plot_rect.bottom())
+                c1 = QColor(self.accent)
+                c1.setAlpha(90)
+                c2 = QColor(self.accent)
+                c2.setAlpha(10)
+                grad.setColorAt(0.0, c1)
+                grad.setColorAt(1.0, c2)
+                painter.fillPath(fill_path, QBrush(grad))
+
+                line_path = QPainterPath()
+                line_path.moveTo(pts[0])
+                for pt in pts[1:]:
+                    line_path.lineTo(pt)
+                painter.setPen(QPen(self.accent, 2.2))
+                painter.drawPath(line_path)
+
+            painter.setBrush(self.accent)
+            painter.setPen(QPen(QColor("#0F172A"), 1.5))
+            for pt in pts:
+                painter.drawEllipse(pt, 4.0, 4.0)
+
+        if self._hover_pos is not None:
+            slot_w = plot_rect.width() / max(2.0, self.view_end - self.view_start)
+            hr_float = self.view_start + (self._hover_pos.x() - plot_rect.left()) / slot_w
+            hr = max(int(self.view_start), min(int(math.ceil(self.view_end)) - 1, int(round(hr_float - 0.5))))
+            value = self.hourly_values[hr] if 0 <= hr < 24 else None
+            cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
+            painter.setPen(QPen(QColor("#CBD5E1"), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(cx, plot_rect.top()), QPointF(cx, plot_rect.bottom()))
+            painter.drawLine(QPointF(plot_rect.left(), self._hover_pos.y()),
+                             QPointF(plot_rect.right(), self._hover_pos.y()))
+            if value is not None:
+                tooltip = f"Hour: {hr:02d}:00  |  Value: {value:.2f}{self.unit}"
+                tw = painter.fontMetrics().horizontalAdvance(tooltip) + 16
+                tx = min(plot_rect.right() - tw, max(plot_rect.left(), cx + 8))
+                ty = max(plot_rect.top(), self._hover_pos.y() - 34)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#020617"))
+                painter.drawRoundedRect(QRectF(tx, ty, tw, 24), 5, 5)
+                painter.setPen(QColor("#F8FAFC"))
+                painter.drawText(QRectF(tx + 8, ty, tw - 16, 24),
+                                 Qt.AlignmentFlag.AlignCenter, tooltip)
+
+
+# ==============================================================================
+# Main Application Window
+# ==============================================================================
+class AirMonitorApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("IoT Air Quality & Environmental Telemetry Station (MQTT + SQLite)")
+        self.resize(1280, 820)
+
+        self.db = DatabaseManager(DB_PATH)
+        self.qsettings = QSettings("AirQualityTelemetry", "Monitor")
+        self.settings = dict(DEFAULT_BASELINES)
+        for key, default in DEFAULT_BASELINES.items():
+            self.settings[key] = self.qsettings.value(f"config/{key}", default, type=float)
+        self.theme_mode = self.qsettings.value("preferences/theme", "Dark")
+        self.last_page = self.qsettings.value("preferences/last_view", 0, type=int)
+        self.last_packet_time = 0.0
+        self.device_online = False
+        self.previous_values = {"temp": None, "humidity": None, "gas": None}
+        self.sensor_history = {"temp": deque(maxlen=10), "humidity": deque(maxlen=10),
+                               "gas": deque(maxlen=10)}
+        self.active_incident = None
+        self.last_incident_logged = 0.0
+
+        # Cooldown tracking so a sustained breach logs cleanly without flooding 100 rows/sec
+        self.last_alert_logged = {}
+
+        self._apply_theme(self.theme_mode)
+        self._build_ui()
+        self._sync_baselines_to_charts()
+        self._switch_page(max(0, min(3, self.last_page)))
+
+        # Start MQTT subscriber
+        self.mqtt = MqttBridge(MQTT_BROKER, MQTT_PORT)
+        self.mqtt.telemetry_received.connect(self._handle_telemetry)
+        self.mqtt.status_changed.connect(self._handle_status_change)
+        self.mqtt.log_line.connect(self._append_terminal_log)
+        self.mqtt.start()
+
+        # Watchdog timer (checks offline timeout & updates rolling timeline smoothly)
+        self.watchdog_timer = QTimer(self)
+        self.watchdog_timer.timeout.connect(self._on_watchdog_tick)
+        self.watchdog_timer.start(1000)
+
+        # Load initial SQLite views
+        self._refresh_history_dates()
+        self._refresh_alerts_page()
+
+    def _apply_dark_theme(self):
+        self._apply_theme("Dark")
+
+    def _apply_theme(self, mode: str):
+        if mode == "System":
+            mode = "Dark" if self.palette().window().color().lightness() < 128 else "Light"
+        dark = mode == "Dark"
+        bg = "#0B111E" if dark else "#F1F5F9"
+        panel = "#111827" if dark else "#FFFFFF"
+        text = "#E2E8F0" if dark else "#0F172A"
+        subtext = "#94A3B8" if dark else "#475569"
+        grid = "#1E293B" if dark else "#CBD5E1"
+        input_bg = "#0F172A" if dark else "#FFFFFF"
+        self.setStyleSheet(
+            f"""
+            QMainWindow, QWidget#CentralRoot {{
+                background-color: {bg};
+                color: {text};
+                font-family: "Segoe UI", sans-serif;
+            }}
+            QFrame#TopBar {{
+                background-color: {panel};
+                border-bottom: 1px solid {grid};
+            }}
+            QPushButton#NavBtn {{
+                background-color: transparent;
+                color: #94A3B8;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 14px;
+                font-weight: 600;
+                font-size: 13px;
+            }}
+            QPushButton#NavBtn:hover {{
+                background-color: #1E293B;
+                color: #F8FAFC;
+            }}
+            QPushButton#NavBtn[active="true"] {{
+                background-color: #1D4ED8;
+                color: #FFFFFF;
+            }}
+            QPushButton#HamburgerBtn {{
+                background-color: #1E293B;
+                color: #F8FAFC;
+                border: 1px solid #334155;
+                border-radius: 6px;
+                padding: 6px 12px;
+                font-size: 16px;
+                font-weight: bold;
+            }}
+            QPushButton#HamburgerBtn:hover {{
+                background-color: #334155;
+            }}
+            QFrame#DrawerPanel {{
+                background-color: {panel};
+                border-left: 1px solid {grid};
+            }}
+            QDoubleSpinBox, QComboBox {{
+                background-color: {input_bg};
+                color: {text};
+                border: 1px solid #334155;
+                border-radius: 5px;
+                padding: 5px 8px;
+                font-size: 12px;
+            }}
+            QPushButton#PrimaryBtn {{
+                background-color: #2563EB;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 14px;
+                font-weight: 600;
+            }}
+            QPushButton#PrimaryBtn:hover {{
+                background-color: #1D4ED8;
+            }}
+            QPushButton#SecondaryBtn {{
+                background-color: #334155;
+                color: #F8FAFC;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 14px;
+                font-weight: 600;
+            }}
+            QPushButton#SecondaryBtn:hover {{
+                background-color: #475569;
+            }}
+            QPlainTextEdit#TerminalView {{
+                background-color: #070B12;
+                color: #34D399;
+                border: 1px solid #1E293B;
+                border-radius: 8px;
+                font-family: "Consolas", "Courier New", monospace;
+                font-size: 12px;
+                padding: 10px;
+            }}
+            QTableWidget {{
+                background-color: {panel};
+                alternate-background-color: {bg};
+                color: {text};
+                gridline-color: {grid};
+                border: 1px solid {grid};
+                border-radius: 8px;
+                font-size: 12px;
+            }}
+            QHeaderView::section {{
+                background-color: #1E293B;
+                color: #F8FAFC;
+                padding: 7px;
+                border: none;
+                font-weight: bold;
+            }}
+            """
+        )
+
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("CentralRoot")
+        self.setCentralWidget(root)
+
+        outer_vbox = QVBoxLayout(root)
+        outer_vbox.setContentsMargins(0, 0, 0, 0)
+        outer_vbox.setSpacing(0)
+
+        # ---------------- Top Navigation Bar ----------------
+        top_bar = QFrame()
+        top_bar.setObjectName("TopBar")
+        top_bar.setFixedHeight(56)
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(16, 6, 16, 6)
+        top_layout.setSpacing(10)
+
+        title_lbl = QLabel("AIR QUALITY TELEMETRY")
+        title_lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #38BDF8; letter-spacing: 0.6px;")
+        top_layout.addWidget(title_lbl)
+
+        self.nav_buttons = []
+        nav_titles = [
+            "1. Live Monitor",
+            "2. Recorded Hourly",
+            "3. Terminal Logs",
+            "4. Threshold Alerts",
+        ]
+        for idx, label in enumerate(nav_titles):
+            btn = QPushButton(label)
+            btn.setObjectName("NavBtn")
+            btn.setProperty("active", "true" if idx == 0 else "false")
+            btn.clicked.connect(lambda checked, i=idx: self._switch_page(i))
+            top_layout.addWidget(btn)
+            self.nav_buttons.append(btn)
+
+        top_layout.addStretch()
+
+        # Global Connection Status Pill
+        self.conn_pill = QLabel("● OFFLINE")
+        self.conn_pill.setStyleSheet(
+            "background-color: #3F1D24; color: #FCA5A5; border: 1px solid #991B1B; "
+            "border-radius: 12px; padding: 4px 12px; font-weight: 700; font-size: 12px;"
+        )
+        top_layout.addWidget(self.conn_pill)
+
+        # Hamburger Menu Toggle Button (Available across all 4 pages)
+        self.hamburger_btn = QPushButton("☰ Baselines")
+        self.hamburger_btn.setObjectName("HamburgerBtn")
+        self.hamburger_btn.setToolTip("Open Reference Baseline & Threshold Settings")
+        self.hamburger_btn.clicked.connect(self._toggle_drawer)
+        top_layout.addWidget(self.hamburger_btn)
+
+        outer_vbox.addWidget(top_bar)
+
+        # ---------------- Main Body + Slide-Over Hamburger Drawer ----------------
+        body_hbox = QHBoxLayout()
+        body_hbox.setContentsMargins(0, 0, 0, 0)
+        body_hbox.setSpacing(0)
+
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_page1_live())
+        self.pages.addWidget(self._build_page2_history())
+        self.pages.addWidget(self._build_page3_terminal())
+        self.pages.addWidget(self._build_page4_alerts())
+        body_hbox.addWidget(self.pages, stretch=1)
+
+        # Hamburger Menu Drawer (Collapsed by default)
+        self.drawer = self._build_hamburger_drawer()
+        self.drawer.setVisible(False)
+        body_hbox.addWidget(self.drawer)
+
+        outer_vbox.addLayout(body_hbox, stretch=1)
+
+    # ---------------- Page 1: Real-Time Task Manager Graphs ----------------
+    def _build_page1_live(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
+
+        # Top KPI strip
+        kpi_row = QHBoxLayout()
+        self.kpi_gas = self._make_kpi_card("MQ-135 Air Quality", "OFFLINE", "#38BDF8")
+        self.kpi_temp = self._make_kpi_card("Temperature (DHT22)", "OFFLINE", "#F97316")
+        self.kpi_hum = self._make_kpi_card("Humidity (DHT22)", "OFFLINE", "#10B981")
+        self.kpi_air_state = self._make_kpi_card("Air Quality", "WAITING", "#A855F7")
+        for card in (self.kpi_gas, self.kpi_temp, self.kpi_hum, self.kpi_air_state):
+            kpi_row.addWidget(card)
+        layout.addLayout(kpi_row)
+
+        # 3 Task-Manager Dynamic Rolling Charts
+        self.chart_gas = TaskManagerChart(
+            title="MQ-135 Gas Sensor Voltage (Dynamic Task-Manager Scale)",
+            unit="V",
+            accent_hex="#38BDF8",
+            hard_min=0.0,
+            hard_max=3.30,
+            min_span=0.25,  # Prevents tiny ADC noise from over-amplifying
+            max_points=90,
+        )
+        self.chart_temp = TaskManagerChart(
+            title="Temperature (DHT22 — Dynamic Auto-Scale)",
+            unit="°C",
+            accent_hex="#F97316",
+            hard_min=-10.0,
+            hard_max=60.0,
+            min_span=2.0,
+            max_points=90,
+        )
+        self.chart_hum = TaskManagerChart(
+            title="Relative Humidity (DHT22 — Dynamic Auto-Scale)",
+            unit="%",
+            accent_hex="#10B981",
+            hard_min=0.0,
+            hard_max=100.0,
+            min_span=4.0,
+            max_points=90,
+        )
+
+        layout.addWidget(self.chart_gas, stretch=1)
+        bottom_charts = QHBoxLayout()
+        bottom_charts.setSpacing(12)
+        bottom_charts.addWidget(self.chart_temp, stretch=1)
+        bottom_charts.addWidget(self.chart_hum, stretch=1)
+        layout.addLayout(bottom_charts, stretch=1)
+        return page
+
+    # ---------------- Page 2: Historical Hourly SQLite Graphs ----------------
+    def _build_page2_history(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
+
+        controls = QHBoxLayout()
+        lbl = QLabel("Select Recorded Date (SQLite):")
+        lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
+        self.date_combo = QComboBox()
+        self.date_combo.setMinimumWidth(180)
+        self.date_combo.currentTextChanged.connect(self._load_selected_date_charts)
+
+        refresh_btn = QPushButton("Refresh Recorded Data")
+        refresh_btn.setObjectName("PrimaryBtn")
+        refresh_btn.clicked.connect(self._refresh_history_dates)
+
+        self.hist_summary_lbl = QLabel("0 records loaded")
+        self.hist_summary_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
+
+        controls.addWidget(lbl)
+        controls.addWidget(self.date_combo)
+        controls.addWidget(refresh_btn)
+        controls.addSpacing(14)
+        controls.addWidget(self.hist_summary_lbl)
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        zoom_row = QHBoxLayout()
+        zoom_in = QPushButton("Zoom In")
+        zoom_out = QPushButton("Zoom Out")
+        reset_zoom = QPushButton("Reset Zoom")
+        zoom_in.setObjectName("SecondaryBtn")
+        zoom_out.setObjectName("SecondaryBtn")
+        reset_zoom.setObjectName("SecondaryBtn")
+        zoom_in.clicked.connect(lambda: self._set_history_zoom(0.8))
+        zoom_out.clicked.connect(lambda: self._set_history_zoom(1.25))
+        reset_zoom.clicked.connect(self._reset_history_zoom)
+        self.range_lbl = QLabel("Viewing: 00:00 → 23:00")
+        self.range_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        zoom_row.addWidget(self.range_lbl)
+        zoom_row.addStretch()
+        zoom_row.addWidget(zoom_in)
+        zoom_row.addWidget(zoom_out)
+        zoom_row.addWidget(reset_zoom)
+        layout.addLayout(zoom_row)
+
+        stats_row = QHBoxLayout()
+        self.stats_temp = self._make_kpi_card("Temperature Statistics", "Avg -- | Min -- | Max --", "#F97316")
+        self.stats_hum = self._make_kpi_card("Humidity Statistics", "Avg -- | Min -- | Max --", "#10B981")
+        self.stats_gas = self._make_kpi_card("Gas Statistics", "Avg -- | Min -- | Max --", "#38BDF8")
+        self.stats_alerts = self._make_kpi_card("Alert Statistics", "Total -- | Warning -- | Danger --", "#EF4444")
+        for card in (self.stats_temp, self.stats_hum, self.stats_gas, self.stats_alerts):
+            stats_row.addWidget(card)
+        layout.addLayout(stats_row)
+
+        # Three separate hourly graphs divided across X-axis by hour (00h..23h)
+        self.hist_gas_chart = HourlyHistoryChart(
+            title="MQ-135 Hourly Average Gas Voltage (00:00 – 23:00)",
+            unit="V",
+            accent_hex="#38BDF8",
+            mode="line",
+            hard_min=0.0,
+        )
+        self.hist_temp_bar = HourlyHistoryChart(
+            title="Hourly Average Temperature Bar Graph (°C per Hour)",
+            unit="°C",
+            accent_hex="#F97316",
+            mode="bar",
+            hard_min=0.0,
+        )
+        self.hist_hum_chart = HourlyHistoryChart(
+            title="Hourly Average Humidity Graph (% RH per Hour)",
+            unit="%",
+            accent_hex="#10B981",
+            mode="line",
+            hard_min=0.0,
+        )
+
+        layout.addWidget(self.hist_gas_chart, stretch=1)
+        layout.addWidget(self.hist_temp_bar, stretch=1)
+        layout.addWidget(self.hist_hum_chart, stretch=1)
+        return page
+
+    # ---------------- Page 3: Direct Terminal Console Logs ----------------
+    def _build_page3_terminal(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        bar = QHBoxLayout()
+        info = QLabel("Live MQTT Broker & Raw JSON Verification Stream")
+        info.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
+        clear_btn = QPushButton("Clear Terminal")
+        clear_btn.setObjectName("SecondaryBtn")
+        clear_btn.clicked.connect(lambda: self.terminal_box.clear())
+        bar.addWidget(info)
+        bar.addStretch()
+        bar.addWidget(clear_btn)
+        layout.addLayout(bar)
+
+        self.terminal_box = QPlainTextEdit()
+        self.terminal_box.setObjectName("TerminalView")
+        self.terminal_box.setReadOnly(True)
+        self.terminal_box.setMaximumBlockCount(2000)
+        layout.addWidget(self.terminal_box, stretch=1)
+        return page
+
+    # ---------------- Page 4: Threshold Crossings & Summary ----------------
+    def _build_page4_alerts(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
+
+        # Top Summary Cards
+        summary_row = QHBoxLayout()
+        self.sum_total_card = self._make_kpi_card("Total Threshold Events", "0", "#38BDF8")
+        self.sum_warn_card = self._make_kpi_card("Total Warnings", "0", "#F59E0B")
+        self.sum_danger_card = self._make_kpi_card("Total Dangers", "0", "#EF4444")
+        self.sum_breakdown_card = self._make_kpi_card("Sensor Breakdown", "Gas: 0 | Temp: 0 | Hum: 0", "#A855F7")
+        for c in (
+            self.sum_total_card,
+            self.sum_warn_card,
+            self.sum_danger_card,
+            self.sum_breakdown_card,
+        ):
+            summary_row.addWidget(c)
+        layout.addLayout(summary_row)
+
+        header_row = QHBoxLayout()
+        lbl = QLabel("Recorded Warning & Danger Threshold Crossings (SQLite: threshold_alerts)")
+        lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
+        refresh_alerts_btn = QPushButton("Refresh Alert Log")
+        refresh_alerts_btn.setObjectName("PrimaryBtn")
+        refresh_alerts_btn.clicked.connect(self._refresh_alerts_page)
+        header_row.addWidget(lbl)
+        header_row.addStretch()
+        header_row.addWidget(refresh_alerts_btn)
+        layout.addLayout(header_row)
+
+        self.alerts_table = QTableWidget(0, 6)
+        self.alerts_table.setHorizontalHeaderLabels(
+            ["Timestamp", "Sensor", "Severity", "Measured Value", "Threshold", "Details"]
+        )
+        self.alerts_table.setAlternatingRowColors(True)
+        self.alerts_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.alerts_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.alerts_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.alerts_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.alerts_table, stretch=1)
+        return page
+
+    # ---------------- Hamburger Drawer: Reference Baselines & Reset ----------------
+    def _build_hamburger_drawer(self):
+        drawer = QFrame()
+        drawer.setObjectName("DrawerPanel")
+        drawer.setMaximumWidth(0)
+        drawer.setMinimumWidth(0)
+
+        scroll = QScrollArea(drawer)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        vbox = QVBoxLayout(inner)
+        vbox.setContentsMargins(16, 16, 16, 16)
+        vbox.setSpacing(12)
+
+        hdr = QLabel("Reference Baselines & Thresholds")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 800; color: #38BDF8;")
+        vbox.addWidget(hdr)
+
+        note = QLabel(
+            "Adjust clean-air reference baselines and alert margins across all pages. "
+            "Default MQ-135 clean-air baseline is calibrated to 1.13 V (out of 3.30 V)."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        vbox.addWidget(note)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.spin_gas_base = self._make_spin(0.10, 3.30, 0.01, self.settings["gas_baseline_v"], " V")
+        self.spin_gas_warn = self._make_spin(0.05, 2.50, 0.05, self.settings["gas_warn_delta_v"], " V")
+        self.spin_gas_danger = self._make_spin(0.10, 3.00, 0.05, self.settings["gas_danger_delta_v"], " V")
+
+        self.spin_temp_base = self._make_spin(0.0, 50.0, 0.5, self.settings["temp_baseline_c"], " °C")
+        self.spin_temp_warn = self._make_spin(10.0, 60.0, 0.5, self.settings["temp_warn_c"], " °C")
+        self.spin_temp_danger = self._make_spin(15.0, 70.0, 0.5, self.settings["temp_danger_c"], " °C")
+
+        self.spin_hum_base = self._make_spin(10.0, 95.0, 1.0, self.settings["hum_baseline_pct"], " %")
+        self.spin_hum_warn = self._make_spin(20.0, 100.0, 1.0, self.settings["hum_warn_pct"], " %")
+        self.spin_hum_danger = self._make_spin(30.0, 100.0, 1.0, self.settings["hum_danger_pct"], " %")
+
+        form.addRow("MQ-135 Clean Baseline:", self.spin_gas_base)
+        form.addRow("MQ-135 Warn (+ΔV):", self.spin_gas_warn)
+        form.addRow("MQ-135 Danger (+ΔV):", self.spin_gas_danger)
+        form.addRow("Temp Baseline:", self.spin_temp_base)
+        form.addRow("Temp Warning Limit:", self.spin_temp_warn)
+        form.addRow("Temp Danger Limit:", self.spin_temp_danger)
+        form.addRow("Humidity Baseline:", self.spin_hum_base)
+        form.addRow("Humidity Warning Limit:", self.spin_hum_warn)
+        form.addRow("Humidity Danger Limit:", self.spin_hum_danger)
+        self.spin_stale = self._make_spin(5.0, 300.0, 5.0,
+                                         float(self.qsettings.value("sensor/stale_seconds", 15.0)), " s")
+        self.spin_frozen = self._make_spin(2.0, 100.0, 1.0,
+                                           float(self.qsettings.value("sensor/frozen_samples", 5.0)), " samples")
+        self.spin_stale.valueChanged.connect(
+            lambda value: self.qsettings.setValue("sensor/stale_seconds", value)
+        )
+        self.spin_frozen.valueChanged.connect(
+            lambda value: self.qsettings.setValue("sensor/frozen_samples", int(value))
+        )
+        form.addRow("Stale Timeout:", self.spin_stale)
+        form.addRow("Frozen Sample Count:", self.spin_frozen)
+
+        spin_settings = (
+            (self.spin_gas_base, "gas_baseline_v"),
+            (self.spin_gas_warn, "gas_warn_delta_v"),
+            (self.spin_gas_danger, "gas_danger_delta_v"),
+            (self.spin_temp_base, "temp_baseline_c"),
+            (self.spin_temp_warn, "temp_warn_c"),
+            (self.spin_temp_danger, "temp_danger_c"),
+            (self.spin_hum_base, "hum_baseline_pct"),
+            (self.spin_hum_warn, "hum_warn_pct"),
+            (self.spin_hum_danger, "hum_danger_pct"),
+        )
+        for spin, key in spin_settings:
+            spin.valueChanged.connect(
+                lambda _value, k=key, sb=spin: self._live_persist_setting(k, sb.value())
+            )
+
+        vbox.addLayout(form)
+
+        theme_label = QLabel("UI Theme")
+        theme_combo = QComboBox()
+        theme_combo.addItems(["Light", "Dark", "System"])
+        theme_combo.setCurrentText(self.theme_mode)
+        theme_combo.currentTextChanged.connect(self._change_theme)
+        form_theme = QFormLayout()
+        form_theme.addRow(theme_label, theme_combo)
+        vbox.addLayout(form_theme)
+
+        apply_btn = QPushButton("Apply Baselines")
+        apply_btn.setObjectName("PrimaryBtn")
+        apply_btn.clicked.connect(self._apply_drawer_baselines)
+
+        reset_btn = QPushButton("Reset to Original Defaults")
+        reset_btn.setObjectName("SecondaryBtn")
+        reset_btn.clicked.connect(self._reset_drawer_baselines)
+
+        vbox.addWidget(apply_btn)
+        vbox.addWidget(reset_btn)
+        vbox.addStretch()
+
+        scroll.setWidget(inner)
+        drawer_layout = QVBoxLayout(drawer)
+        drawer_layout.setContentsMargins(0, 0, 0, 0)
+        drawer_layout.addWidget(scroll)
+        return drawer
+
+    @staticmethod
+    def _make_spin(min_v, max_v, step, val, suffix):
+        sb = QDoubleSpinBox()
+        sb.setRange(min_v, max_v)
+        sb.setSingleStep(step)
+        sb.setValue(val)
+        sb.setSuffix(suffix)
+        return sb
+
+    @staticmethod
+    def _make_kpi_card(title: str, value: str, accent_hex: str):
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background-color: #141B29; border: 1px solid #2A3447; "
+            f"border-left: 4px solid {accent_hex}; border-radius: 8px; }}"
+        )
+        v = QVBoxLayout(card)
+        v.setContentsMargins(12, 8, 12, 8)
+        v.setSpacing(2)
+        t_lbl = QLabel(title)
+        t_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; border: none;")
+        v_lbl = QLabel(value)
+        v_lbl.setObjectName("KpiValue")
+        v_lbl.setStyleSheet("color: #F8FAFC; font-size: 15px; font-weight: 800; border: none;")
+        v.addWidget(t_lbl)
+        v.addWidget(v_lbl)
+        return card
+
+    @staticmethod
+    def _set_kpi_value(card: QFrame, text: str, color_hex: str = "#F8FAFC"):
+        lbl = card.findChild(QLabel, "KpiValue")
+        if lbl:
+            lbl.setText(text)
+            lbl.setStyleSheet(f"color: {color_hex}; font-size: 15px; font-weight: 800; border: none;")
+
+    # ---------------- Navigation & Hamburger Drawer Actions ----------------
+    def _switch_page(self, index: int):
+        self.pages.setCurrentIndex(index)
+        self.qsettings.setValue("preferences/last_view", index)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setProperty("active", "true" if i == index else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        if index == 1:
+            self._refresh_history_dates()
+        elif index == 3:
+            self._refresh_alerts_page()
+
+    def _toggle_drawer(self):
+        opening = self.drawer.maximumWidth() == 0
+        if hasattr(self, "drawer_animation"):
+            self.drawer_animation.stop()
+        self.drawer_animation = QPropertyAnimation(self.drawer, b"maximumWidth")
+        self.drawer_animation.setDuration(260)
+        self.drawer_animation.setStartValue(0 if opening else 340)
+        self.drawer_animation.setEndValue(340 if opening else 0)
+        self.drawer_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.drawer.setVisible(True)
+        if not opening:
+            self.drawer_animation.finished.connect(lambda: self.drawer.setVisible(False))
+        self.drawer_animation.start()
+
+    def _apply_drawer_baselines(self):
+        self.settings["gas_baseline_v"] = self.spin_gas_base.value()
+        self.settings["gas_warn_delta_v"] = self.spin_gas_warn.value()
+        self.settings["gas_danger_delta_v"] = self.spin_gas_danger.value()
+        self.settings["temp_baseline_c"] = self.spin_temp_base.value()
+        self.settings["temp_warn_c"] = self.spin_temp_warn.value()
+        self.settings["temp_danger_c"] = self.spin_temp_danger.value()
+        self.settings["hum_baseline_pct"] = self.spin_hum_base.value()
+        self.settings["hum_warn_pct"] = self.spin_hum_warn.value()
+        self.settings["hum_danger_pct"] = self.spin_hum_danger.value()
+        self._persist_settings()
+        self._sync_baselines_to_charts()
+        self._append_terminal_log(
+            f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [CONFIG] Updated reference baselines "
+            f"(Gas clean baseline = {self.settings['gas_baseline_v']:.2f} V)"
+        )
+
+    def _reset_drawer_baselines(self):
+        self.settings = dict(DEFAULT_BASELINES)
+        self.spin_gas_base.setValue(self.settings["gas_baseline_v"])
+        self.spin_gas_warn.setValue(self.settings["gas_warn_delta_v"])
+        self.spin_gas_danger.setValue(self.settings["gas_danger_delta_v"])
+        self.spin_temp_base.setValue(self.settings["temp_baseline_c"])
+        self.spin_temp_warn.setValue(self.settings["temp_warn_c"])
+        self.spin_temp_danger.setValue(self.settings["temp_danger_c"])
+        self.spin_hum_base.setValue(self.settings["hum_baseline_pct"])
+        self.spin_hum_warn.setValue(self.settings["hum_warn_pct"])
+        self.spin_hum_danger.setValue(self.settings["hum_danger_pct"])
+        self._persist_settings()
+        self._sync_baselines_to_charts()
+        self._append_terminal_log(
+            f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [CONFIG] Reset baselines to factory defaults (1.13 V)"
+        )
+
+    def _persist_settings(self):
+        for key, value in self.settings.items():
+            self.qsettings.setValue(f"config/{key}", value)
+        self.qsettings.sync()
+
+    def _live_persist_setting(self, key: str, value: float):
+        self.settings[key] = value
+        self.qsettings.setValue(f"config/{key}", value)
+        self.qsettings.sync()
+        self._sync_baselines_to_charts()
+
+    def _change_theme(self, mode: str):
+        self.theme_mode = mode
+        self.qsettings.setValue("preferences/theme", mode)
+        self.qsettings.sync()
+        self._apply_theme(mode)
+
+    def _sync_baselines_to_charts(self):
+        g_base = self.settings["gas_baseline_v"]
+        self.chart_gas.set_thresholds(
+            g_base,
+            g_base + self.settings["gas_warn_delta_v"],
+            g_base + self.settings["gas_danger_delta_v"],
+        )
+        self.chart_temp.set_thresholds(
+            self.settings["temp_baseline_c"],
+            self.settings["temp_warn_c"],
+            self.settings["temp_danger_c"],
+        )
+        self.chart_hum.set_thresholds(
+            self.settings["hum_baseline_pct"],
+            self.settings["hum_warn_pct"],
+            self.settings["hum_danger_pct"],
+        )
+
+    @staticmethod
+    def _aqi_status(gas_v):
+        if gas_v is None:
+            return "WAITING", "#A855F7"
+        if gas_v < 1.2:
+            return "GOOD", "#22C55E"
+        if gas_v < 2.0:
+            return "MODERATE", "#EAB308"
+        if gas_v <= 2.4:
+            return "POOR", "#EF4444"
+        return "CRITICAL", "#7F1D1D"
+
+    def _update_trend_kpi(self, card, metric: str, value: float, unit: str,
+                          decimals: int = 1, raw_suffix: str = ""):
+        previous = self.previous_values.get(metric)
+        if previous is None:
+            symbol, color = "→", "#94A3B8"
+        elif abs(value - previous) < 1e-9:
+            symbol, color = "→", "#94A3B8"
+        elif (metric == "gas" and value < previous) or (metric != "gas" and value < previous):
+            symbol, color = ("↓", "#22C55E")
+        else:
+            symbol, color = ("↑", "#EF4444")
+        formatted = f"{value:.{decimals}f}{unit}{raw_suffix} {symbol}"
+        self._set_kpi_value(card, formatted, color)
+        self.previous_values[metric] = value
+
+    # ---------------- Live Telemetry & Threshold Evaluation ----------------
+    def _handle_status_change(self, is_online: bool, status_text: str):
+        self._set_online_state(is_online, status_text)
+
+    def _set_online_state(self, is_online: bool, label_text: str = ""):
+        self.device_online = is_online
+        self.chart_gas.set_online(is_online)
+        self.chart_temp.set_online(is_online)
+        self.chart_hum.set_online(is_online)
+
+        if is_online:
+            self.conn_pill.setText(f"● {label_text or 'ONLINE'}")
+            self.conn_pill.setStyleSheet(
+                "background-color: #064E3B; color: #6EE7B7; border: 1px solid #059669; "
+                "border-radius: 12px; padding: 4px 12px; font-weight: 700; font-size: 12px;"
+            )
+        else:
+            self.conn_pill.setText(f"● {label_text or 'OFFLINE'}")
+            self.conn_pill.setStyleSheet(
+                "background-color: #3F1D24; color: #FCA5A5; border: 1px solid #991B1B; "
+                "border-radius: 12px; padding: 4px 12px; font-weight: 700; font-size: 12px;"
+            )
+            self._set_kpi_value(self.kpi_gas, "OFFLINE", "#EF4444")
+            self._set_kpi_value(self.kpi_temp, "OFFLINE", "#EF4444")
+            self._set_kpi_value(self.kpi_hum, "OFFLINE", "#EF4444")
+            self._set_kpi_value(self.kpi_air_state, "DEVICE OFFLINE", "#EF4444")
+
+    def _handle_telemetry(self, data: dict, raw_json: str, ts_str: str):
+        now_dt = datetime.now()
+        self.last_packet_time = time.time()
+        if not self.device_online:
+            self._set_online_state(True, "ONLINE")
+
+        temp = data.get("temp")
+        hum = data.get("humidity")
+        gas_raw = data.get("gas_raw")
+        gas_v = data.get("gas_voltage")
+
+        # 1. Persist every incoming JSON body to SQLite
+        self.db.insert_telemetry(
+            ts=now_dt,
+            topic=TOPIC_TELEMETRY,
+            raw_json=raw_json,
+            temp=temp,
+            humidity=hum,
+            gas_raw=gas_raw,
+            gas_voltage=gas_v,
+        )
+
+        # 2. Push into Task-Manager real-time charts (nulls safely handled as None)
+        self.chart_gas.push_value(gas_v)
+        self.chart_temp.push_value(temp)
+        self.chart_hum.push_value(hum)
+
+        # 3. Update KPI cards & evaluate thresholds
+        g_base = self.settings["gas_baseline_v"]
+        g_warn = g_base + self.settings["gas_warn_delta_v"]
+        g_danger = g_base + self.settings["gas_danger_delta_v"]
+
+        if gas_v is not None:
+            delta_v = gas_v - g_base
+            raw_txt = f" (ADC {gas_raw})" if gas_raw is not None else ""
+            self._update_trend_kpi(self.kpi_gas, "gas", gas_v, " V", 2, raw_txt)
+            aqi_status, aqi_color = self._aqi_status(gas_v)
+            self._set_kpi_value(self.kpi_air_state, aqi_status, aqi_color)
+            if aqi_status in ("POOR", "UNHEALTHY", "CRITICAL"):
+                severity = "DANGER" if aqi_status in ("UNHEALTHY", "CRITICAL") else "WARNING"
+                threshold = 1.8 if severity == "DANGER" else 1.4
+                self._record_threshold_event(
+                    now_dt, "Air Quality", severity, gas_v, threshold, "V",
+                    f"Air quality classified as {aqi_status} at {gas_v:.2f}V",
+                )
+
+            if gas_v >= g_danger:
+                self._record_threshold_event(
+                    now_dt,
+                    "MQ-135 Gas",
+                    "DANGER",
+                    gas_v,
+                    g_danger,
+                    "V",
+                    f"Gas voltage {gas_v:.2f}V exceeded danger limit {g_danger:.2f}V (baseline {g_base:.2f}V)",
+                )
+            elif gas_v >= g_warn:
+                self._record_threshold_event(
+                    now_dt,
+                    "MQ-135 Gas",
+                    "WARNING",
+                    gas_v,
+                    g_warn,
+                    "V",
+                    f"Gas voltage {gas_v:.2f}V exceeded warning limit {g_warn:.2f}V (baseline {g_base:.2f}V)",
+                )
+        else:
+            self._set_kpi_value(self.kpi_gas, "NULL / SENSOR N/A", "#F59E0B")
+
+        if temp is not None:
+            self._update_trend_kpi(self.kpi_temp, "temp", temp, " °C", 1)
+            if temp >= self.settings["temp_danger_c"]:
+                self._record_threshold_event(
+                    now_dt,
+                    "DHT22 Temp",
+                    "DANGER",
+                    temp,
+                    self.settings["temp_danger_c"],
+                    "°C",
+                    f"Temperature {temp:.1f}°C exceeded danger limit {self.settings['temp_danger_c']:.1f}°C",
+                )
+            elif temp >= self.settings["temp_warn_c"]:
+                self._record_threshold_event(
+                    now_dt,
+                    "DHT22 Temp",
+                    "WARNING",
+                    temp,
+                    self.settings["temp_warn_c"],
+                    "°C",
+                    f"Temperature {temp:.1f}°C exceeded warning limit {self.settings['temp_warn_c']:.1f}°C",
+                )
+        else:
+            self._set_kpi_value(self.kpi_temp, "NULL / SENSOR N/A", "#F59E0B")
+
+        if hum is not None:
+            self._update_trend_kpi(self.kpi_hum, "humidity", hum, " %", 1)
+            if hum >= self.settings["hum_danger_pct"]:
+                self._record_threshold_event(
+                    now_dt,
+                    "DHT22 Humidity",
+                    "DANGER",
+                    hum,
+                    self.settings["hum_danger_pct"],
+                    "%",
+                    f"Humidity {hum:.1f}% exceeded danger limit {self.settings['hum_danger_pct']:.1f}%",
+                )
+            elif hum >= self.settings["hum_warn_pct"]:
+                self._record_threshold_event(
+                    now_dt,
+                    "DHT22 Humidity",
+                    "WARNING",
+                    hum,
+                    self.settings["hum_warn_pct"],
+                    "%",
+                    f"Humidity {hum:.1f}% exceeded warning limit {self.settings['hum_warn_pct']:.1f}%",
+                )
+        else:
+            self._set_kpi_value(self.kpi_hum, "NULL / SENSOR N/A", "#F59E0B")
+
+        for metric, value in (("temp", temp), ("humidity", hum), ("gas", gas_v)):
+            if value is not None:
+                self.sensor_history[metric].append(value)
+        self._evaluate_sensor_health(now_dt)
+        self._evaluate_incident(now_dt)
+
+    def _evaluate_sensor_health(self, ts: datetime):
+        frozen_count = int(self.qsettings.value("sensor/frozen_samples", 5))
+        stale_seconds = float(self.qsettings.value("sensor/stale_seconds", 15.0))
+        now = time.time()
+        names = {"temp": "Temperature", "humidity": "Humidity", "gas": "Gas Voltage"}
+        for metric, history in self.sensor_history.items():
+            if len(history) >= frozen_count and len(set(round(v, 6) for v in history)) == 1:
+                key = (f"{names[metric]} Sensor", "FROZEN")
+                if now - self.last_alert_logged.get(key, 0.0) >= 30.0:
+                    self.last_alert_logged[key] = now
+                    self.db.insert_alert(ts, f"{names[metric]} Sensor", "WARNING",
+                                         history[-1], 0.0, "", "Sensor FROZEN: value unchanged for "
+                                         f"{frozen_count} consecutive samples")
+                    self._append_terminal_log(
+                        f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [WARNING] "
+                        f"{names[metric]} Sensor: Frozen telemetry detected"
+                    )
+
+        if now - self.last_packet_time > stale_seconds and self.last_packet_time > 0:
+            key = ("Telemetry Sensor", "STALE")
+            if now - self.last_alert_logged.get(key, 0.0) >= 30.0:
+                self.last_alert_logged[key] = now
+                self.db.insert_alert(ts, "Telemetry Sensor", "WARNING", stale_seconds,
+                                     stale_seconds, "s", "Sensor STALE: no telemetry change received")
+                self._append_terminal_log(
+                    f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [WARNING] "
+                    "Telemetry Sensor: Stale data detected"
+                )
+
+    def _evaluate_incident(self, ts: datetime):
+        participants = {}
+        temp = self.sensor_history["temp"][-1] if self.sensor_history["temp"] else None
+        hum = self.sensor_history["humidity"][-1] if self.sensor_history["humidity"] else None
+        gas = self.sensor_history["gas"][-1] if self.sensor_history["gas"] else None
+        if temp is not None:
+            if temp >= self.settings["temp_danger_c"]:
+                participants["Temperature"] = "Danger"
+            elif temp >= self.settings["temp_warn_c"]:
+                participants["Temperature"] = "Warning"
+        if hum is not None:
+            if hum >= self.settings["hum_danger_pct"]:
+                participants["Humidity"] = "Danger"
+            elif hum >= self.settings["hum_warn_pct"]:
+                participants["Humidity"] = "Warning"
+        if gas is not None:
+            if gas > 2.2:
+                participants["Gas"] = "Danger"
+            elif gas >= self.settings["gas_baseline_v"] + self.settings["gas_danger_delta_v"]:
+                participants["Gas"] = "Danger"
+            elif gas >= self.settings["gas_baseline_v"] + self.settings["gas_warn_delta_v"]:
+                participants["Gas"] = "Warning"
+
+        now = time.time()
+        if participants:
+            signature = tuple(sorted(participants.items()))
+            if not self.active_incident or self.active_incident[0] != signature:
+                severity = "Danger" if "Danger" in participants.values() else "Warning"
+                description = "Environmental Incident: " + "; ".join(
+                    f"{sensor}: {status}" for sensor, status in sorted(participants.items())
+                )
+                if now - self.last_incident_logged >= 5.0:
+                    self.db.insert_incident(ts, severity, list(participants), description)
+                    self.last_incident_logged = now
+                    self._append_terminal_log(
+                        f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [INCIDENT] {description}"
+                    )
+                self.active_incident = (signature, ts)
+        else:
+            if self.active_incident is not None:
+                self.db.close_latest_incident(ts)
+            self.active_incident = None
+
+    def _record_threshold_event(
+        self,
+        ts: datetime,
+        sensor: str,
+        severity: str,
+        value: float,
+        threshold: float,
+        unit: str,
+        message: str,
+    ):
+        # Log immediately on transition or every 5 seconds during sustained breach
+        key = (sensor, severity)
+        now_sec = time.time()
+        if now_sec - self.last_alert_logged.get(key, 0.0) < 5.0:
+            return
+        self.last_alert_logged[key] = now_sec
+        self.db.insert_alert(ts, sensor, severity, value, threshold, unit, message)
+        self._append_terminal_log(
+            f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [{severity}] {sensor}: {message}"
+        )
+        if self.pages.currentIndex() == 3:
+            self._refresh_alerts_page()
+
+    def _on_watchdog_tick(self):
+        if self.device_online and (time.time() - self.last_packet_time > OFFLINE_TIMEOUT_SEC):
+            self._set_online_state(False, "OFFLINE (Timeout)")
+            self.chart_gas.push_value(None)
+            self.chart_temp.push_value(None)
+            self.chart_hum.push_value(None)
+
+    def _set_history_zoom(self, factor: float):
+        charts = (self.hist_gas_chart, self.hist_temp_bar, self.hist_hum_chart)
+        for chart in charts:
+            span = max(2.0, chart.view_end - chart.view_start)
+            new_span = max(2.0, min(24.0, span * factor))
+            center = (chart.view_start + chart.view_end) / 2.0
+            chart.view_start = max(0.0, center - new_span / 2.0)
+            chart.view_end = min(24.0, chart.view_start + new_span)
+            if chart.view_end == 24.0:
+                chart.view_start = max(0.0, 24.0 - new_span)
+            chart.update()
+        self._update_range_label()
+
+    def _reset_history_zoom(self):
+        for chart in (self.hist_gas_chart, self.hist_temp_bar, self.hist_hum_chart):
+            chart.reset_zoom()
+        self._update_range_label()
+
+    def _update_range_label(self):
+        start = int(round(self.hist_gas_chart.view_start))
+        end = int(round(self.hist_gas_chart.view_end))
+        self.range_lbl.setText(f"Viewing: {start:02d}:00 → {end:02d}:00")
+
+    # ---------------- Page 2 & Page 4 SQLite Refresh Helpers ----------------
+    def _refresh_history_dates(self):
+        current = self.date_combo.currentText()
+        dates = self.db.get_available_dates()
+        self.date_combo.blockSignals(True)
+        self.date_combo.clear()
+        self.date_combo.addItems(dates)
+        if current in dates:
+            self.date_combo.setCurrentText(current)
+        self.date_combo.blockSignals(False)
+        if self.date_combo.count() > 0:
+            self._load_selected_date_charts(self.date_combo.currentText())
+
+    def _load_selected_date_charts(self, date_str: str):
+        if not date_str:
+            return
+        hourly = self.db.get_hourly_aggregates(date_str)
+        gas_vals = [hourly[h]["avg_gas_v"] for h in range(24)]
+        temp_vals = [hourly[h]["avg_temp"] for h in range(24)]
+        hum_vals = [hourly[h]["avg_hum"] for h in range(24)]
+        total_samples = sum(hourly[h]["count"] for h in range(24))
+
+        self.hist_gas_chart.set_hourly_values(gas_vals)
+        self.hist_temp_bar.set_hourly_values(temp_vals)
+        self.hist_hum_chart.set_hourly_values(hum_vals)
+        self.hist_summary_lbl.setText(
+            f"Date: {date_str}  |  Total stored JSON packets: {total_samples}"
+        )
+        telemetry, alerts = self.db.get_statistics(date_str)
+        def fmt(row, prefix):
+            avg = row[f"{prefix}_avg"]
+            mn = row[f"{prefix}_min"]
+            mx = row[f"{prefix}_max"]
+            if avg is None:
+                return "Avg -- | Min -- | Max --"
+            return f"Avg {avg:.2f} | Min {mn:.2f} | Max {mx:.2f}"
+        self._set_kpi_value(self.stats_temp, fmt(telemetry, "temp").replace(" | ", "°C | ").replace("Max ", "Max ") + "°C", "#F97316")
+        self._set_kpi_value(self.stats_hum, fmt(telemetry, "hum").replace(" | ", "% | ") + "%", "#10B981")
+        self._set_kpi_value(self.stats_gas, fmt(telemetry, "gas").replace(" | ", "V | ") + "V", "#38BDF8")
+        total = alerts["total"] if alerts and alerts["total"] is not None else 0
+        warnings = alerts["warnings"] if alerts and alerts["warnings"] is not None else 0
+        dangers = alerts["dangers"] if alerts and alerts["dangers"] is not None else 0
+        self._set_kpi_value(self.stats_alerts,
+                            f"Total {total} | Warning {warnings} | Danger {dangers}",
+                            "#EF4444")
+
+    def _refresh_alerts_page(self):
+        summary_rows, alert_rows = self.db.get_alerts_and_summary(limit=250)
+
+        total_warn = 0
+        total_danger = 0
+        sensor_counts = {"MQ-135 Gas": 0, "DHT22 Temp": 0, "DHT22 Humidity": 0}
+
+        for r in summary_rows:
+            sev = r["severity"]
+            cnt = int(r["cnt"])
+            if sev == "WARNING":
+                total_warn += cnt
+            elif sev == "DANGER":
+                total_danger += cnt
+            if r["sensor"] in sensor_counts:
+                sensor_counts[r["sensor"]] += cnt
+
+        self._set_kpi_value(self.sum_total_card, str(total_warn + total_danger), "#38BDF8")
+        self._set_kpi_value(self.sum_warn_card, str(total_warn), "#F59E0B")
+        self._set_kpi_value(self.sum_danger_card, str(total_danger), "#EF4444")
+        self._set_kpi_value(
+            self.sum_breakdown_card,
+            f"Gas: {sensor_counts['MQ-135 Gas']} | Temp: {sensor_counts['DHT22 Temp']} | Hum: {sensor_counts['DHT22 Humidity']}",
+            "#E2E8F0",
+        )
+
+        self.alerts_table.setRowCount(len(alert_rows))
+        for row_idx, r in enumerate(alert_rows):
+            sev = r["severity"]
+            sev_color = QColor("#EF4444") if sev == "DANGER" else QColor("#F59E0B")
+
+            items = [
+                QTableWidgetItem(r["ts_iso"]),
+                QTableWidgetItem(r["sensor"]),
+                QTableWidgetItem(sev),
+                QTableWidgetItem(f"{r['value']:.2f} {r['unit']}"),
+                QTableWidgetItem(f"{r['threshold']:.2f} {r['unit']}"),
+                QTableWidgetItem(r["message"]),
+            ]
+            items[2].setForeground(sev_color)
+            font = items[2].font()
+            font.setBold(True)
+            items[2].setFont(font)
+
+            for col_idx, item in enumerate(items):
+                self.alerts_table.setItem(row_idx, col_idx, item)
+
+    def _append_terminal_log(self, line: str):
+        self.terminal_box.appendPlainText(line)
+
+    def closeEvent(self, event):
+        self.watchdog_timer.stop()
+        self.mqtt.stop()
+        event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = AirMonitorApp()
+    window.show()
+    sys.exit(app.exec())
