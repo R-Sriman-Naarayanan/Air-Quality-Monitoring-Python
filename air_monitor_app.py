@@ -41,6 +41,8 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
+    QGuiApplication,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -100,6 +102,21 @@ DEFAULT_BASELINES = {
 
 OFFLINE_TIMEOUT_SEC = 7.0  # Marks device offline if no packet received in 7s
 ALERT_EPISODE_GAP_SEC = 30  # Legacy alerts closer than this belong to one breach
+
+
+def _get_ui_scale(widget: QWidget) -> float:
+    """Computes a gentle UI scale factor relative to a standard 96 DPI reference."""
+    screen = widget.window().windowHandle().screen() if widget.window() and widget.window().windowHandle() else None
+    if screen is None:
+        screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return 1.0
+    dpi = screen.logicalDotsPerInch() if screen.logicalDotsPerInch() > 0 else 96.0
+    return max(0.85, min(1.6, dpi / 96.0))
+
+
+def _scaled_px(base_px: float, scale: float, minimum: float = 1.0) -> float:
+    return max(minimum, base_px * scale)
 
 
 # ==============================================================================
@@ -672,14 +689,13 @@ class TaskManagerChart(QWidget):
         self.is_online = False
         self.current_val = None
 
-        # Dynamic Y-axis state (smoothed)
         self.disp_y_min = hard_min
         self.disp_y_max = hard_min + min_span
         self._hover_pos = None
         self._plot_rect = None
         self.setMouseTracking(True)
 
-        self.setMinimumHeight(195)
+        self.setMinimumHeight(150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_thresholds(self, baseline: float, warn: float, danger: float):
@@ -759,22 +775,36 @@ class TaskManagerChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        w = self.width()
-        h = self.height()
+        w = float(self.width())
+        h = float(self.height())
+        s = _get_ui_scale(self)
 
-        # Card background
-        card_rect = QRectF(0.5, 0.5, w - 1, h - 1)
-        painter.setPen(QPen(QColor("#2A3447"), 1.2))
+        title_font = QFont(self.font())
+        title_font.setPointSizeF(max(8.5, 9.5 * s))
+        title_font.setBold(True)
+
+        val_font = QFont(self.font())
+        val_font.setPointSizeF(max(9.0, 10.5 * s))
+        val_font.setBold(True)
+
+        tick_font = QFont("Consolas")
+        tick_font.setPointSizeF(max(7.5, 8.0 * s))
+
+        foot_font = QFont(self.font())
+        foot_font.setPointSizeF(max(7.5, 8.0 * s))
+
+        title_h = QFontMetrics(title_font).height()
+        tick_h = QFontMetrics(tick_font).height()
+        foot_h = QFontMetrics(foot_font).height()
+
+        pad_x = _scaled_px(14, s)
+        header_h = _scaled_px(12, s) + title_h
+
+        card_rect = QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
+        painter.setPen(QPen(QColor("#2A3447"), _scaled_px(1.2, s)))
         painter.setBrush(QColor("#141B29"))
-        painter.drawRoundedRect(card_rect, 10, 10)
+        painter.drawRoundedRect(card_rect, _scaled_px(10, s), _scaled_px(10, s))
 
-        # Header area
-        header_h = 38
-        painter.setPen(QColor("#E2E8F0"))
-        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-        painter.drawText(16, 25, self.title)
-
-        # Current reading / Offline status pill on top right
         if not self.is_online:
             status_text = "OFFLINE"
             status_color = QColor("#EF4444")
@@ -789,26 +819,42 @@ class TaskManagerChart(QWidget):
             elif self.warn_val is not None and self.current_val >= self.warn_val:
                 status_color = QColor("#F59E0B")
 
-        painter.setPen(status_color)
-        painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        painter.drawText(
-            QRectF(w - 220, 6, 204, 28),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            status_text,
-        )
+        val_w = QFontMetrics(val_font).horizontalAdvance(status_text) + _scaled_px(10, s)
+        max_val_w = max(_scaled_px(70, s), w * 0.42)
+        val_w = min(val_w, max_val_w)
+        val_rect = QRectF(w - pad_x - val_w, _scaled_px(4, s), val_w, header_h)
 
-        # Plot area bounds
-        left_pad = 54
-        right_pad = 16
-        top_pad = header_h + 6
-        bot_pad = 24
-        plot_w = max(10, w - left_pad - right_pad)
-        plot_h = max(10, h - top_pad - bot_pad)
+        title_rect = QRectF(
+            pad_x,
+            _scaled_px(4, s),
+            max(_scaled_px(40, s), val_rect.left() - pad_x - _scaled_px(8, s)),
+            header_h,
+        )
+        elided_title = QFontMetrics(title_font).elidedText(
+            self.title, Qt.TextElideMode.ElideRight, int(title_rect.width())
+        )
+        painter.setPen(QColor("#E2E8F0"))
+        painter.setFont(title_font)
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_title)
+
+        painter.setPen(status_color)
+        painter.setFont(val_font)
+        elided_val = QFontMetrics(val_font).elidedText(
+            status_text, Qt.AlignmentFlag.AlignRight and Qt.TextElideMode.ElideLeft, int(val_rect.width())
+        )
+        painter.drawText(val_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, elided_val)
+
+        y_label_w = QFontMetrics(tick_font).horizontalAdvance("-99.99") + _scaled_px(10, s)
+        left_pad = _scaled_px(8, s) + y_label_w
+        right_pad = _scaled_px(14, s)
+        top_pad = header_h + _scaled_px(10, s)
+        bot_pad = foot_h + _scaled_px(8, s)
+        plot_w = max(10.0, w - left_pad - right_pad)
+        plot_h = max(10.0, h - top_pad - bot_pad)
         plot_rect = QRectF(left_pad, top_pad, plot_w, plot_h)
         self._plot_rect = plot_rect
 
-        # Plot frame & gridlines (Task Manager style)
-        painter.setPen(QPen(QColor("#232D42"), 1))
+        painter.setPen(QPen(QColor("#232D42"), _scaled_px(1.0, s)))
         painter.setBrush(QColor("#0E1420"))
         painter.drawRect(plot_rect)
 
@@ -820,9 +866,8 @@ class TaskManagerChart(QWidget):
             ratio = max(0.0, min(1.0, ratio))
             return plot_rect.bottom() - ratio * plot_rect.height()
 
-        # Horizontal grid lines (4 intervals) + Y-axis labels
-        grid_pen = QPen(QColor("#1E293B"), 1, Qt.PenStyle.SolidLine)
-        painter.setFont(QFont("Consolas", 8))
+        grid_pen = QPen(QColor("#1E293B"), _scaled_px(1.0, s), Qt.PenStyle.SolidLine)
+        painter.setFont(tick_font)
         for i in range(5):
             frac = i / 4.0
             y_pos = plot_rect.bottom() - frac * plot_rect.height()
@@ -833,12 +878,11 @@ class TaskManagerChart(QWidget):
             tick_val = y_min + frac * (y_max - y_min)
             painter.setPen(QColor("#94A3B8"))
             painter.drawText(
-                QRectF(4, y_pos - 8, left_pad - 10, 16),
+                QRectF(_scaled_px(4, s), y_pos - tick_h * 0.5, y_label_w - _scaled_px(4, s), tick_h),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 f"{tick_val:.2f}",
             )
 
-        # Vertical grid lines (6 intervals)
         for i in range(1, 6):
             x_pos = plot_rect.left() + (i / 6.0) * plot_rect.width()
             painter.setPen(grid_pen)
@@ -846,18 +890,16 @@ class TaskManagerChart(QWidget):
                 QPointF(x_pos, plot_rect.top()), QPointF(x_pos, plot_rect.bottom())
             )
 
-        # Draw reference baseline & warning dashed lines if inside current Y range
         if self.baseline_val is not None and y_min <= self.baseline_val <= y_max:
             by = val_to_y(self.baseline_val)
-            painter.setPen(QPen(QColor("#38BDF8"), 1, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor("#38BDF8"), _scaled_px(1.0, s), Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(plot_rect.left(), by), QPointF(plot_rect.right(), by))
 
         if self.warn_val is not None and y_min <= self.warn_val <= y_max:
             wy = val_to_y(self.warn_val)
-            painter.setPen(QPen(QColor("#F59E0B"), 1, Qt.PenStyle.DotLine))
+            painter.setPen(QPen(QColor("#F59E0B"), _scaled_px(1.0, s), Qt.PenStyle.DotLine))
             painter.drawLine(QPointF(plot_rect.left(), wy), QPointF(plot_rect.right(), wy))
 
-        # Plot contiguous non-null segments with Task Manager gradient fill
         n = len(self.data)
         step_x = plot_rect.width() / max(1, n - 1)
 
@@ -883,7 +925,7 @@ class TaskManagerChart(QWidget):
         grad.setColorAt(0.0, top_fill)
         grad.setColorAt(1.0, bot_fill)
 
-        line_pen = QPen(self.accent, 2.0)
+        line_pen = QPen(self.accent, _scaled_px(2.0, s))
 
         for seg in segments:
             if len(seg) >= 2:
@@ -902,67 +944,69 @@ class TaskManagerChart(QWidget):
                 painter.setPen(line_pen)
                 painter.drawPath(line_path)
             elif len(seg) == 1:
-                painter.setPen(QPen(self.accent, 4))
+                painter.setPen(QPen(self.accent, _scaled_px(4.0, s)))
                 painter.drawPoint(seg[0])
 
-        # Footer scale span readout
+        foot_text = f"Dynamic: {y_min:.2f} – {y_max:.2f} {self.unit}  |  {self.max_points} pts"
+        elided_foot = QFontMetrics(foot_font).elidedText(
+            foot_text, Qt.TextElideMode.ElideRight, int(plot_rect.width())
+        )
         painter.setPen(QColor("#64748B"))
-        painter.setFont(QFont("Segoe UI", 8))
+        painter.setFont(foot_font)
         painter.drawText(
-            QRectF(plot_rect.left(), plot_rect.bottom() + 2, plot_rect.width(), 18),
+            QRectF(plot_rect.left(), plot_rect.bottom() + _scaled_px(2, s), plot_rect.width(), foot_h),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            f"Dynamic Window: {y_min:.2f} – {y_max:.2f} {self.unit}  |  Rolling {self.max_points} samples",
+            elided_foot,
         )
 
         if self._hover_pos is not None:
-            step_x = plot_rect.width() / max(1, len(self.data) - 1)
             index = round((self._hover_pos.x() - plot_rect.left()) / step_x)
             index = max(0, min(len(self.data) - 1, index))
             value = list(self.data)[index]
             x = plot_rect.left() + index * step_x
-            painter.setPen(QPen(QColor("#CBD5E1"), 1, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor("#CBD5E1"), _scaled_px(1.0, s), Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(x, plot_rect.top()), QPointF(x, plot_rect.bottom()))
             painter.drawLine(QPointF(plot_rect.left(), self._hover_pos.y()),
                              QPointF(plot_rect.right(), self._hover_pos.y()))
             if value is not None:
                 y = val_to_y(value)
-                painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+                painter.setPen(QPen(QColor("#FFFFFF"), _scaled_px(1.5, s)))
                 painter.setBrush(self.accent)
-                painter.drawEllipse(QPointF(x, y), 4.5, 4.5)
-                tooltip = f"Index: {index}  |  Value: {value:.2f}{self.unit}"
+                painter.drawEllipse(QPointF(x, y), _scaled_px(4.5, s), _scaled_px(4.5, s))
+                tooltip = f"#{index}: {value:.2f}{self.unit}"
+                painter.setFont(tick_font)
                 metrics = painter.fontMetrics()
-                tw = metrics.horizontalAdvance(tooltip) + 16
-                tx = min(plot_rect.right() - tw, max(plot_rect.left(), x + 8))
-                ty = min(plot_rect.bottom() - 28, max(plot_rect.top(), y - 34))
+                tw = min(plot_rect.width(), metrics.horizontalAdvance(tooltip) + _scaled_px(14, s))
+                th = metrics.height() + _scaled_px(8, s)
+                tx = min(plot_rect.right() - tw, max(plot_rect.left(), x + _scaled_px(8, s)))
+                ty = min(plot_rect.bottom() - th, max(plot_rect.top(), y - th - _scaled_px(6, s)))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#020617"))
-                painter.drawRoundedRect(QRectF(tx, ty, tw, 24), 5, 5)
+                painter.drawRoundedRect(QRectF(tx, ty, tw, th), _scaled_px(5, s), _scaled_px(5, s))
                 painter.setPen(QColor("#F8FAFC"))
-                painter.drawText(QRectF(tx + 8, ty, tw - 16, 24),
+                painter.drawText(QRectF(tx + _scaled_px(4, s), ty, tw - _scaled_px(8, s), th),
                                  Qt.AlignmentFlag.AlignCenter, tooltip)
 
-        # Offline Banner Overlay
         if not self.is_online:
             overlay = QColor(15, 23, 42, 165)
             painter.fillRect(plot_rect, overlay)
             painter.setPen(QColor("#FCA5A5"))
-            painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
-            painter.drawText(
-                plot_rect,
-                Qt.AlignmentFlag.AlignCenter,
-                "DEVICE OFFLINE — Waiting for MQTT Telemetry...",
+            off_font = QFont(self.font())
+            off_font.setPointSizeF(max(9.0, 11.0 * s))
+            off_font.setBold(True)
+            painter.setFont(off_font)
+            elided_off = QFontMetrics(off_font).elidedText(
+                "DEVICE OFFLINE — Waiting for Telemetry...",
+                Qt.TextElideMode.ElideRight,
+                max(20, int(plot_rect.width() - _scaled_px(16, s))),
             )
+            painter.drawText(plot_rect, Qt.AlignmentFlag.AlignCenter, elided_off)
 
 
 # ==============================================================================
 # Custom Widget 2: Hourly Historical Chart (Bar or Line across 00..23 Hours)
 # ==============================================================================
 class HourlyHistoryChart(QWidget):
-    """
-    Displays 24 hourly buckets (00:00 to 23:00) from SQLite recorded data.
-    Supports 'line' (with shaded area) or 'bar' mode.
-    """
-
     def __init__(
         self,
         title: str,
@@ -985,7 +1029,7 @@ class HourlyHistoryChart(QWidget):
         self._plot_rect = None
         self._drag_pos = None
         self.setMouseTracking(True)
-        self.setMinimumHeight(200)
+        self.setMinimumHeight(155)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_hourly_values(self, values_24):
@@ -1042,39 +1086,63 @@ class HourlyHistoryChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        w = self.width()
-        h = self.height()
+        w = float(self.width())
+        h = float(self.height())
+        s = _get_ui_scale(self)
 
-        painter.setPen(QPen(QColor("#2A3447"), 1.2))
+        title_font = QFont(self.font())
+        title_font.setPointSizeF(max(8.5, 9.5 * s))
+        title_font.setBold(True)
+
+        tick_font = QFont("Consolas")
+        tick_font.setPointSizeF(max(7.5, 8.0 * s))
+
+        title_h = QFontMetrics(title_font).height()
+        tick_h = QFontMetrics(tick_font).height()
+        y_label_w = QFontMetrics(tick_font).horizontalAdvance("-99.99") + _scaled_px(10, s)
+
+        pad_x = _scaled_px(14, s)
+        header_h = _scaled_px(10, s) + title_h
+
+        painter.setPen(QPen(QColor("#2A3447"), _scaled_px(1.2, s)))
         painter.setBrush(QColor("#141B29"))
-        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
+        painter.drawRoundedRect(QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0)),
+                                _scaled_px(10, s), _scaled_px(10, s))
 
         painter.setPen(QColor("#E2E8F0"))
-        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-        painter.drawText(16, 24, self.title)
+        painter.setFont(title_font)
+        elided_title = QFontMetrics(title_font).elidedText(
+            self.title, Qt.TextElideMode.ElideRight, max(20, int(w - 2 * pad_x))
+        )
+        painter.drawText(
+            QRectF(pad_x, _scaled_px(4, s), max(20.0, w - 2 * pad_x), header_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided_title,
+        )
 
-        left_pad = 54
-        right_pad = 16
-        top_pad = 36
-        bot_pad = 28
+        left_pad = _scaled_px(8, s) + y_label_w
+        right_pad = _scaled_px(14, s)
+        top_pad = header_h + _scaled_px(8, s)
+        bot_pad = tick_h + _scaled_px(8, s)
         plot_rect = QRectF(
-            left_pad, top_pad, max(10, w - left_pad - right_pad), max(10, h - top_pad - bot_pad)
+            left_pad, top_pad, max(10.0, w - left_pad - right_pad), max(10.0, h - top_pad - bot_pad)
         )
         self._plot_rect = plot_rect
 
-        painter.setPen(QPen(QColor("#232D42"), 1))
+        painter.setPen(QPen(QColor("#232D42"), _scaled_px(1.0, s)))
         painter.setBrush(QColor("#0E1420"))
         painter.drawRect(plot_rect)
 
         valid = [v for v in self.hourly_values if v is not None]
         if not valid:
             painter.setPen(QColor("#64748B"))
-            painter.setFont(QFont("Segoe UI", 10))
-            painter.drawText(
-                plot_rect,
-                Qt.AlignmentFlag.AlignCenter,
+            painter.setFont(title_font)
+            elided_empty = QFontMetrics(title_font).elidedText(
                 "No SQLite telemetry recorded for selected date",
+                Qt.TextElideMode.ElideRight,
+                max(20, int(plot_rect.width() - _scaled_px(12, s))),
             )
+            painter.drawText(plot_rect, Qt.AlignmentFlag.AlignCenter, elided_empty)
             return
 
         v_min = min(self.hard_min, min(valid)) if self.mode == "bar" else min(valid)
@@ -1087,32 +1155,33 @@ class HourlyHistoryChart(QWidget):
             if self.mode == "line":
                 v_min = max(self.hard_min, v_min - pad)
 
-        # Horizontal grid + Y labels
-        painter.setFont(QFont("Consolas", 8))
+        painter.setFont(tick_font)
         for i in range(5):
             frac = i / 4.0
             y_pos = plot_rect.bottom() - frac * plot_rect.height()
-            painter.setPen(QPen(QColor("#1E293B"), 1))
+            painter.setPen(QPen(QColor("#1E293B"), _scaled_px(1.0, s)))
             painter.drawLine(QPointF(plot_rect.left(), y_pos), QPointF(plot_rect.right(), y_pos))
             val = v_min + frac * (v_max - v_min)
             painter.setPen(QColor("#94A3B8"))
             painter.drawText(
-                QRectF(4, y_pos - 8, left_pad - 10, 16),
+                QRectF(_scaled_px(4, s), y_pos - tick_h * 0.5, y_label_w - _scaled_px(4, s), tick_h),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 f"{val:.2f}",
             )
 
-        # X-axis hour labels (00..23)
         visible_span = max(2.0, self.view_end - self.view_start)
         slot_w = plot_rect.width() / visible_span
+        label_w = QFontMetrics(tick_font).horizontalAdvance("23h") + _scaled_px(8, s)
+        step_hr = 1 if slot_w >= label_w * 1.15 else (2 if slot_w >= label_w * 0.65 else 4)
+
         for hr in range(24):
             if hr < self.view_start or hr >= self.view_end:
                 continue
             cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
-            if hr % 2 == 0 or w > 950:
+            if hr % step_hr == 0:
                 painter.setPen(QColor("#94A3B8"))
                 painter.drawText(
-                    QRectF(cx - 14, plot_rect.bottom() + 4, 28, 18),
+                    QRectF(cx - label_w * 0.5, plot_rect.bottom() + _scaled_px(2, s), label_w, tick_h),
                     Qt.AlignmentFlag.AlignCenter,
                     f"{hr:02d}h",
                 )
@@ -1122,7 +1191,7 @@ class HourlyHistoryChart(QWidget):
             return plot_rect.bottom() - max(0.0, min(1.0, ratio)) * plot_rect.height()
 
         if self.mode == "bar":
-            bar_w = max(4.0, slot_w * 0.62)
+            bar_w = max(_scaled_px(3.0, s), slot_w * 0.62)
             for hr, val in enumerate(self.hourly_values):
                 if val is None or hr < self.view_start or hr >= self.view_end:
                     continue
@@ -1132,7 +1201,7 @@ class HourlyHistoryChart(QWidget):
                     cx - bar_w / 2.0,
                     top_y,
                     bar_w,
-                    max(2.0, plot_rect.bottom() - top_y),
+                    max(_scaled_px(2.0, s), plot_rect.bottom() - top_y),
                 )
                 grad = QLinearGradient(0, bar_rect.top(), 0, bar_rect.bottom())
                 c1 = QColor(self.accent)
@@ -1141,21 +1210,19 @@ class HourlyHistoryChart(QWidget):
                 c2.setAlpha(110)
                 grad.setColorAt(0.0, c1)
                 grad.setColorAt(1.0, c2)
-                painter.setPen(QPen(self.accent, 1))
+                painter.setPen(QPen(self.accent, _scaled_px(1.0, s)))
                 painter.setBrush(QBrush(grad))
-                painter.drawRoundedRect(bar_rect, 3, 3)
+                painter.drawRoundedRect(bar_rect, _scaled_px(3, s), _scaled_px(3, s))
 
-                # Value label on top of bar if wide enough
-                if slot_w >= 26:
+                if slot_w >= QFontMetrics(tick_font).horizontalAdvance("99.9") + _scaled_px(6, s):
                     painter.setPen(QColor("#E2E8F0"))
-                    painter.setFont(QFont("Consolas", 7))
+                    painter.setFont(tick_font)
                     painter.drawText(
-                        QRectF(cx - 18, top_y - 14, 36, 12),
+                        QRectF(cx - slot_w * 0.5, top_y - tick_h - _scaled_px(2, s), slot_w, tick_h),
                         Qt.AlignmentFlag.AlignCenter,
                         f"{val:.1f}",
                     )
         else:
-            # Line + shaded area across available hours
             pts = []
             for hr, val in enumerate(self.hourly_values):
                 if val is not None and self.view_start <= hr < self.view_end:
@@ -1183,34 +1250,36 @@ class HourlyHistoryChart(QWidget):
                 line_path.moveTo(pts[0])
                 for pt in pts[1:]:
                     line_path.lineTo(pt)
-                painter.setPen(QPen(self.accent, 2.2))
+                painter.setPen(QPen(self.accent, _scaled_px(2.2, s)))
                 painter.drawPath(line_path)
 
             painter.setBrush(self.accent)
-            painter.setPen(QPen(QColor("#0F172A"), 1.5))
+            painter.setPen(QPen(QColor("#0F172A"), _scaled_px(1.5, s)))
             for pt in pts:
-                painter.drawEllipse(pt, 4.0, 4.0)
+                painter.drawEllipse(pt, _scaled_px(4.0, s), _scaled_px(4.0, s))
 
         if self._hover_pos is not None:
-            slot_w = plot_rect.width() / max(2.0, self.view_end - self.view_start)
             hr_float = self.view_start + (self._hover_pos.x() - plot_rect.left()) / slot_w
             hr = max(int(self.view_start), min(int(math.ceil(self.view_end)) - 1, int(round(hr_float - 0.5))))
             value = self.hourly_values[hr] if 0 <= hr < 24 else None
             cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
-            painter.setPen(QPen(QColor("#CBD5E1"), 1, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(QColor("#CBD5E1"), _scaled_px(1.0, s), Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(cx, plot_rect.top()), QPointF(cx, plot_rect.bottom()))
             painter.drawLine(QPointF(plot_rect.left(), self._hover_pos.y()),
                              QPointF(plot_rect.right(), self._hover_pos.y()))
             if value is not None:
-                tooltip = f"Hour: {hr:02d}:00  |  Value: {value:.2f}{self.unit}"
-                tw = painter.fontMetrics().horizontalAdvance(tooltip) + 16
-                tx = min(plot_rect.right() - tw, max(plot_rect.left(), cx + 8))
-                ty = max(plot_rect.top(), self._hover_pos.y() - 34)
+                tooltip = f"{hr:02d}:00 | {value:.2f}{self.unit}"
+                painter.setFont(tick_font)
+                metrics = painter.fontMetrics()
+                tw = min(plot_rect.width(), metrics.horizontalAdvance(tooltip) + _scaled_px(14, s))
+                th = metrics.height() + _scaled_px(8, s)
+                tx = min(plot_rect.right() - tw, max(plot_rect.left(), cx + _scaled_px(8, s)))
+                ty = max(plot_rect.top(), self._hover_pos.y() - th - _scaled_px(6, s))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#020617"))
-                painter.drawRoundedRect(QRectF(tx, ty, tw, 24), 5, 5)
+                painter.drawRoundedRect(QRectF(tx, ty, tw, th), _scaled_px(5, s), _scaled_px(5, s))
                 painter.setPen(QColor("#F8FAFC"))
-                painter.drawText(QRectF(tx + 8, ty, tw - 16, 24),
+                painter.drawText(QRectF(tx + _scaled_px(4, s), ty, tw - _scaled_px(8, s), th),
                                  Qt.AlignmentFlag.AlignCenter, tooltip)
 
 
@@ -1221,7 +1290,6 @@ class AirMonitorApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("IoT Air Quality & Environmental Telemetry Station (MQTT + SQLite)")
-        self.resize(1280, 820)
 
         self.db = DatabaseManager(DB_PATH)
         self.qsettings = QSettings("AirQualityTelemetry", "Monitor")
@@ -1240,7 +1308,9 @@ class AirMonitorApp(QMainWindow):
         self.stale_alert_id = None
         self.active_incident = None
         self.last_incident_logged = 0.0
+        self._screen_hooked = False
 
+        self._fit_to_available_screen()
         self._apply_theme(self.theme_mode)
         self._build_ui()
         self._sync_baselines_to_charts()
@@ -1262,6 +1332,41 @@ class AirMonitorApp(QMainWindow):
         self._refresh_history_dates()
         self._refresh_alerts_page()
 
+    def _fit_to_available_screen(self, target_screen=None):
+        screen = target_screen or QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(1100, 720)
+            return
+        avail = screen.availableGeometry()
+        desired_w = min(1280, max(820, int(avail.width() * 0.88)))
+        desired_h = min(820, max(560, int(avail.height() * 0.88)))
+        desired_w = min(desired_w, avail.width())
+        desired_h = min(desired_h, avail.height())
+        self.resize(desired_w, desired_h)
+
+        # Clamp position inside target screen if already shown or on another screen
+        pos = self.pos()
+        nx = max(avail.left(), min(pos.x(), avail.right() - self.width()))
+        ny = max(avail.top(), min(pos.y(), avail.bottom() - self.height()))
+        if pos.x() < avail.left() or pos.y() < avail.top() or (pos.x() + self.width()) > avail.right() or (pos.y() + self.height()) > avail.bottom():
+            self.move(nx, ny)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._screen_hooked and self.windowHandle() is not None:
+            self.windowHandle().screenChanged.connect(self._on_screen_changed)
+            self._screen_hooked = True
+
+    def _on_screen_changed(self, screen):
+        if screen is None:
+            return
+        self._fit_to_available_screen(screen)
+        for chart in (
+            self.chart_gas, self.chart_temp, self.chart_hum,
+            self.hist_gas_chart, self.hist_temp_bar, self.hist_hum_chart,
+        ):
+            chart.update()
+
     def _apply_dark_theme(self):
         self._apply_theme("Dark")
 
@@ -1280,7 +1385,7 @@ class AirMonitorApp(QMainWindow):
             QMainWindow, QWidget#CentralRoot {{
                 background-color: {bg};
                 color: {text};
-                font-family: "Segoe UI", sans-serif;
+                font-family: "Segoe UI", "Inter", "Noto Sans", sans-serif;
             }}
             QFrame#TopBar {{
                 background-color: {panel};
@@ -1291,9 +1396,8 @@ class AirMonitorApp(QMainWindow):
                 color: #94A3B8;
                 border: none;
                 border-radius: 6px;
-                padding: 8px 14px;
+                padding: 6px 10px;
                 font-weight: 600;
-                font-size: 13px;
             }}
             QPushButton#NavBtn:hover {{
                 background-color: #1E293B;
@@ -1308,8 +1412,7 @@ class AirMonitorApp(QMainWindow):
                 color: #F8FAFC;
                 border: 1px solid #334155;
                 border-radius: 6px;
-                padding: 6px 12px;
-                font-size: 16px;
+                padding: 5px 10px;
                 font-weight: bold;
             }}
             QPushButton#HamburgerBtn:hover {{
@@ -1319,20 +1422,19 @@ class AirMonitorApp(QMainWindow):
                 background-color: {panel};
                 border-left: 1px solid {grid};
             }}
-            QDoubleSpinBox, QComboBox {{
+            QDoubleSpinBox, QComboBox, QDateEdit, QTimeEdit {{
                 background-color: {input_bg};
                 color: {text};
                 border: 1px solid #334155;
                 border-radius: 5px;
-                padding: 5px 8px;
-                font-size: 12px;
+                padding: 4px 7px;
             }}
             QPushButton#PrimaryBtn {{
                 background-color: #2563EB;
                 color: white;
                 border: none;
                 border-radius: 6px;
-                padding: 8px 14px;
+                padding: 7px 12px;
                 font-weight: 600;
             }}
             QPushButton#PrimaryBtn:hover {{
@@ -1343,7 +1445,7 @@ class AirMonitorApp(QMainWindow):
                 color: #F8FAFC;
                 border: none;
                 border-radius: 6px;
-                padding: 8px 14px;
+                padding: 7px 12px;
                 font-weight: 600;
             }}
             QPushButton#SecondaryBtn:hover {{
@@ -1355,7 +1457,6 @@ class AirMonitorApp(QMainWindow):
                 border: 1px solid #1E293B;
                 border-radius: 8px;
                 font-family: "Consolas", "Courier New", monospace;
-                font-size: 12px;
                 padding: 10px;
             }}
             QTableWidget {{
@@ -1365,12 +1466,11 @@ class AirMonitorApp(QMainWindow):
                 gridline-color: {grid};
                 border: 1px solid {grid};
                 border-radius: 8px;
-                font-size: 12px;
             }}
             QHeaderView::section {{
                 background-color: #1E293B;
                 color: #F8FAFC;
-                padding: 7px;
+                padding: 6px;
                 border: none;
                 font-weight: bold;
             }}
@@ -1389,42 +1489,43 @@ class AirMonitorApp(QMainWindow):
         # ---------------- Top Navigation Bar ----------------
         top_bar = QFrame()
         top_bar.setObjectName("TopBar")
-        top_bar.setFixedHeight(56)
+        top_bar.setMinimumHeight(48)
+        top_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(16, 6, 16, 6)
-        top_layout.setSpacing(10)
+        top_layout.setContentsMargins(12, 6, 12, 6)
+        top_layout.setSpacing(6)
 
-        title_lbl = QLabel("AIR QUALITY TELEMETRY")
-        title_lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #38BDF8; letter-spacing: 0.6px;")
+        title_lbl = QLabel("AIR TELEMETRY")
+        title_lbl.setStyleSheet("font-size: 13px; font-weight: 800; color: #38BDF8; letter-spacing: 0.4px;")
         top_layout.addWidget(title_lbl)
 
         self.nav_buttons = []
         nav_titles = [
-            "1. Live Monitor",
-            "2. Recorded Hourly",
-            "3. Terminal Logs",
-            "4. Threshold Alerts",
-            "5. Export Reports",
+            "1. Live",
+            "2. Hourly",
+            "3. Logs",
+            "4. Alerts",
+            "5. Export",
         ]
         for idx, label in enumerate(nav_titles):
             btn = QPushButton(label)
             btn.setObjectName("NavBtn")
             btn.setProperty("active", "true" if idx == 0 else "false")
+            btn.setMinimumWidth(56)
+            btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda checked, i=idx: self._switch_page(i))
             top_layout.addWidget(btn)
             self.nav_buttons.append(btn)
 
         top_layout.addStretch()
 
-        # Global Connection Status Pill
         self.conn_pill = QLabel("● OFFLINE")
         self.conn_pill.setStyleSheet(
             "background-color: #3F1D24; color: #FCA5A5; border: 1px solid #991B1B; "
-            "border-radius: 12px; padding: 4px 12px; font-weight: 700; font-size: 12px;"
+            "border-radius: 12px; padding: 3px 10px; font-weight: 700; font-size: 11px;"
         )
         top_layout.addWidget(self.conn_pill)
 
-        # Hamburger Menu Toggle Button (Available across all 4 pages)
         self.hamburger_btn = QPushButton("☰ Baselines")
         self.hamburger_btn.setObjectName("HamburgerBtn")
         self.hamburger_btn.setToolTip("Open Reference Baseline & Threshold Settings")
@@ -1457,27 +1558,27 @@ class AirMonitorApp(QMainWindow):
     def _build_page1_live(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(10)
 
-        # Top KPI strip
-        kpi_row = QHBoxLayout()
+        kpi_row = QGridLayout()
+        kpi_row.setHorizontalSpacing(8)
+        kpi_row.setVerticalSpacing(8)
         self.kpi_gas = self._make_kpi_card("MQ-135 Air Quality", "OFFLINE", "#38BDF8")
         self.kpi_temp = self._make_kpi_card("Temperature (DHT22)", "OFFLINE", "#F97316")
         self.kpi_hum = self._make_kpi_card("Humidity (DHT22)", "OFFLINE", "#10B981")
         self.kpi_air_state = self._make_kpi_card("Air Quality", "WAITING", "#A855F7")
-        for card in (self.kpi_gas, self.kpi_temp, self.kpi_hum, self.kpi_air_state):
-            kpi_row.addWidget(card)
+        for idx, card in enumerate((self.kpi_gas, self.kpi_temp, self.kpi_hum, self.kpi_air_state)):
+            kpi_row.addWidget(card, idx // 2, idx % 2)
         layout.addLayout(kpi_row)
 
-        # 3 Task-Manager Dynamic Rolling Charts
         self.chart_gas = TaskManagerChart(
             title="MQ-135 Gas Sensor Voltage (Dynamic Task-Manager Scale)",
             unit="V",
             accent_hex="#38BDF8",
             hard_min=0.0,
             hard_max=3.30,
-            min_span=0.25,  # Prevents tiny ADC noise from over-amplifying
+            min_span=0.25,
             max_points=90,
         )
         self.chart_temp = TaskManagerChart(
@@ -1501,7 +1602,7 @@ class AirMonitorApp(QMainWindow):
 
         layout.addWidget(self.chart_gas, stretch=1)
         bottom_charts = QHBoxLayout()
-        bottom_charts.setSpacing(12)
+        bottom_charts.setSpacing(10)
         bottom_charts.addWidget(self.chart_temp, stretch=1)
         bottom_charts.addWidget(self.chart_hum, stretch=1)
         layout.addLayout(bottom_charts, stretch=1)
@@ -1509,40 +1610,45 @@ class AirMonitorApp(QMainWindow):
 
     # ---------------- Page 2: Historical Hourly SQLite Graphs ----------------
     def _build_page2_history(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(10)
 
         controls = QHBoxLayout()
-        lbl = QLabel("Select Recorded Date (SQLite):")
-        lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
+        controls.setSpacing(8)
+        lbl = QLabel("Recorded Date:")
+        lbl.setStyleSheet("font-weight: 700; color: #CBD5E1;")
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat("yyyy-MM-dd")
         self.date_edit.setDate(QDate.currentDate())
         self.date_edit.setMaximumDate(QDate.currentDate())
-        self.date_edit.setMinimumWidth(150)
+        self.date_edit.setMinimumWidth(120)
         self.date_edit.dateChanged.connect(
             lambda selected: self._load_selected_date_charts(selected.toString("yyyy-MM-dd"))
         )
 
-        refresh_btn = QPushButton("Refresh Recorded Data")
+        refresh_btn = QPushButton("Refresh Data")
         refresh_btn.setObjectName("PrimaryBtn")
         refresh_btn.clicked.connect(self._refresh_history_dates)
 
         self.hist_summary_lbl = QLabel("0 records loaded")
-        self.hist_summary_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.hist_summary_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
         controls.addWidget(lbl)
         controls.addWidget(self.date_edit)
         controls.addWidget(refresh_btn)
-        controls.addSpacing(14)
         controls.addWidget(self.hist_summary_lbl)
         controls.addStretch()
         layout.addLayout(controls)
 
         zoom_row = QHBoxLayout()
+        zoom_row.setSpacing(6)
         zoom_in = QPushButton("Zoom In")
         zoom_out = QPushButton("Zoom Out")
         reset_zoom = QPushButton("Reset Zoom")
@@ -1553,7 +1659,7 @@ class AirMonitorApp(QMainWindow):
         zoom_out.clicked.connect(lambda: self._set_history_zoom(1.25))
         reset_zoom.clicked.connect(self._reset_history_zoom)
         self.range_lbl = QLabel("Viewing: 00:00 → 23:00")
-        self.range_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.range_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
         zoom_row.addWidget(self.range_lbl)
         zoom_row.addStretch()
         zoom_row.addWidget(zoom_in)
@@ -1561,16 +1667,17 @@ class AirMonitorApp(QMainWindow):
         zoom_row.addWidget(reset_zoom)
         layout.addLayout(zoom_row)
 
-        stats_row = QHBoxLayout()
-        self.stats_temp = self._make_kpi_card("Temperature Statistics", "Avg -- | Min -- | Max --", "#F97316")
-        self.stats_hum = self._make_kpi_card("Humidity Statistics", "Avg -- | Min -- | Max --", "#10B981")
-        self.stats_gas = self._make_kpi_card("Gas Statistics", "Avg -- | Min -- | Max --", "#38BDF8")
-        self.stats_alerts = self._make_kpi_card("Alert Statistics", "Total -- | Warning -- | Danger --", "#EF4444")
-        for card in (self.stats_temp, self.stats_hum, self.stats_gas, self.stats_alerts):
-            stats_row.addWidget(card)
+        stats_row = QGridLayout()
+        stats_row.setHorizontalSpacing(8)
+        stats_row.setVerticalSpacing(8)
+        self.stats_temp = self._make_kpi_card("Temp Stats", "Avg -- | Min -- | Max --", "#F97316")
+        self.stats_hum = self._make_kpi_card("Humidity Stats", "Avg -- | Min -- | Max --", "#10B981")
+        self.stats_gas = self._make_kpi_card("Gas Stats", "Avg -- | Min -- | Max --", "#38BDF8")
+        self.stats_alerts = self._make_kpi_card("Alert Stats", "Total -- | Warn -- | Danger --", "#EF4444")
+        for idx, card in enumerate((self.stats_temp, self.stats_hum, self.stats_gas, self.stats_alerts)):
+            stats_row.addWidget(card, idx // 2, idx % 2)
         layout.addLayout(stats_row)
 
-        # Three separate hourly graphs divided across X-axis by hour (00h..23h)
         self.hist_gas_chart = HourlyHistoryChart(
             title="MQ-135 Hourly Average Gas Voltage (00:00 – 23:00)",
             unit="V",
@@ -1596,18 +1703,19 @@ class AirMonitorApp(QMainWindow):
         layout.addWidget(self.hist_gas_chart, stretch=1)
         layout.addWidget(self.hist_temp_bar, stretch=1)
         layout.addWidget(self.hist_hum_chart, stretch=1)
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     # ---------------- Page 3: Direct Terminal Console Logs ----------------
     def _build_page3_terminal(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
 
         bar = QHBoxLayout()
         info = QLabel("Live MQTT Broker & Raw JSON Verification Stream")
-        info.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
+        info.setStyleSheet("font-weight: 700; color: #CBD5E1;")
         clear_btn = QPushButton("Clear Terminal")
         clear_btn.setObjectName("SecondaryBtn")
         clear_btn.clicked.connect(lambda: self.terminal_box.clear())
@@ -1627,27 +1735,29 @@ class AirMonitorApp(QMainWindow):
     def _build_page4_alerts(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(10)
 
-        # Top Summary Cards
-        summary_row = QHBoxLayout()
-        self.sum_total_card = self._make_kpi_card("Total Breach Episodes", "0", "#38BDF8")
+        summary_row = QGridLayout()
+        summary_row.setHorizontalSpacing(8)
+        summary_row.setVerticalSpacing(8)
+        self.sum_total_card = self._make_kpi_card("Total Episodes", "0", "#38BDF8")
         self.sum_warn_card = self._make_kpi_card("Warning Episodes", "0", "#F59E0B")
         self.sum_danger_card = self._make_kpi_card("Danger Episodes", "0", "#EF4444")
         self.sum_breakdown_card = self._make_kpi_card("Sensor Breakdown", "Gas: 0 | Temp: 0 | Hum: 0", "#A855F7")
-        for c in (
+        for idx, c in enumerate((
             self.sum_total_card,
             self.sum_warn_card,
             self.sum_danger_card,
             self.sum_breakdown_card,
-        ):
-            summary_row.addWidget(c)
+        )):
+            summary_row.addWidget(c, idx // 2, idx % 2)
         layout.addLayout(summary_row)
 
         header_row = QHBoxLayout()
-        lbl = QLabel("Threshold breach episodes (repeated samples grouped into one event)")
-        lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
+        header_row.setSpacing(8)
+        lbl = QLabel("Threshold breach episodes")
+        lbl.setStyleSheet("font-weight: 700; color: #CBD5E1;")
         refresh_alerts_btn = QPushButton("Refresh Alert Log")
         refresh_alerts_btn.setObjectName("PrimaryBtn")
         refresh_alerts_btn.clicked.connect(self._refresh_alerts_page)
@@ -1666,55 +1776,61 @@ class AirMonitorApp(QMainWindow):
         )
         self.alerts_table.setAlternatingRowColors(True)
         self.alerts_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.alerts_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.alerts_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.alerts_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.alerts_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.alerts_table.horizontalHeader().setStretchLastSection(True)
+        self.alerts_table.resizeColumnsToContents()
         layout.addWidget(self.alerts_table, stretch=1)
         return page
 
     def _build_page5_exports(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(18)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(14)
 
         title = QLabel("Export Reports")
-        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #38BDF8;")
+        title.setStyleSheet("font-size: 18px; font-weight: 800; color: #38BDF8;")
         layout.addWidget(title)
         description = QLabel(
             "Choose a date and time range for telemetry exports. Threshold alert reports include "
             "all recorded breach episodes and their duration/sample analytics."
         )
         description.setWordWrap(True)
-        description.setStyleSheet("color: #94A3B8; font-size: 13px;")
+        description.setStyleSheet("color: #94A3B8;")
         layout.addWidget(description)
 
-        range_row = QHBoxLayout()
-        range_row.addWidget(QLabel("From:"))
+        range_grid = QGridLayout()
+        range_grid.setHorizontalSpacing(8)
+        range_grid.setVerticalSpacing(8)
+        range_grid.addWidget(QLabel("From:"), 0, 0)
         self.export_start_date = QDateEdit(QDate.currentDate())
         self.export_start_date.setCalendarPopup(True)
         self.export_start_date.setDisplayFormat("yyyy-MM-dd")
         self.export_start_date.setMaximumDate(QDate.currentDate())
         self.export_start_time = QTimeEdit(QTime(0, 0, 0))
         self.export_start_time.setDisplayFormat("HH:mm:ss")
-        range_row.addWidget(self.export_start_date)
-        range_row.addWidget(self.export_start_time)
-        range_row.addSpacing(12)
-        range_row.addWidget(QLabel("To:"))
+        range_grid.addWidget(self.export_start_date, 0, 1)
+        range_grid.addWidget(self.export_start_time, 0, 2)
+
+        range_grid.addWidget(QLabel("To:"), 1, 0)
         self.export_end_date = QDateEdit(QDate.currentDate())
         self.export_end_date.setCalendarPopup(True)
         self.export_end_date.setDisplayFormat("yyyy-MM-dd")
         self.export_end_date.setMaximumDate(QDate.currentDate())
         self.export_end_time = QTimeEdit(datetime.now().time().replace(microsecond=0))
         self.export_end_time.setDisplayFormat("HH:mm:ss")
-        range_row.addWidget(self.export_end_date)
-        range_row.addWidget(self.export_end_time)
-        range_row.addStretch()
-        layout.addLayout(range_row)
+        range_grid.addWidget(self.export_end_date, 1, 1)
+        range_grid.addWidget(self.export_end_time, 1, 2)
+        range_grid.setColumnStretch(3, 1)
+        layout.addLayout(range_grid)
 
         button_grid = QGridLayout()
-        button_grid.setHorizontalSpacing(16)
-        button_grid.setVerticalSpacing(16)
+        button_grid.setHorizontalSpacing(12)
+        button_grid.setVerticalSpacing(12)
         exports = (
             ("Export Raw Telemetry Logs PDF", QStyle.StandardPixmap.SP_FileIcon,
              self._export_raw_logs_pdf),
@@ -1727,13 +1843,15 @@ class AirMonitorApp(QMainWindow):
             button = QPushButton(label)
             button.setObjectName("PrimaryBtn")
             button.setIcon(self.style().standardIcon(icon))
-            button.setIconSize(QSize(24, 24))
-            button.setMinimumHeight(64)
+            button.setIconSize(QSize(20, 20))
+            button.setMinimumHeight(52)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             button.clicked.connect(callback)
             button_grid.addWidget(button, index // 2, index % 2)
         layout.addLayout(button_grid)
         layout.addStretch()
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     # ---------------- Hamburger Drawer: Reference Baselines & Reset ----------------
     def _build_hamburger_drawer(self):
@@ -1748,11 +1866,11 @@ class AirMonitorApp(QMainWindow):
 
         inner = QWidget()
         vbox = QVBoxLayout(inner)
-        vbox.setContentsMargins(16, 16, 16, 16)
-        vbox.setSpacing(12)
+        vbox.setContentsMargins(14, 14, 14, 14)
+        vbox.setSpacing(10)
 
         hdr = QLabel("Reference Baselines & Thresholds")
-        hdr.setStyleSheet("font-size: 15px; font-weight: 800; color: #38BDF8;")
+        hdr.setStyleSheet("font-size: 14px; font-weight: 800; color: #38BDF8;")
         vbox.addWidget(hdr)
 
         note = QLabel(
@@ -1764,7 +1882,7 @@ class AirMonitorApp(QMainWindow):
         vbox.addWidget(note)
 
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
 
         self.spin_gas_base = self._make_spin(0.10, 3.30, 0.01, self.settings["gas_baseline_v"], " V")
         self.spin_gas_warn = self._make_spin(0.05, 2.50, 0.05, self.settings["gas_warn_delta_v"], " V")
@@ -1778,14 +1896,14 @@ class AirMonitorApp(QMainWindow):
         self.spin_hum_warn = self._make_spin(20.0, 100.0, 1.0, self.settings["hum_warn_pct"], " %")
         self.spin_hum_danger = self._make_spin(30.0, 100.0, 1.0, self.settings["hum_danger_pct"], " %")
 
-        form.addRow("MQ-135 Clean Baseline:", self.spin_gas_base)
+        form.addRow("MQ-135 Baseline:", self.spin_gas_base)
         form.addRow("MQ-135 Warn (+ΔV):", self.spin_gas_warn)
         form.addRow("MQ-135 Danger (+ΔV):", self.spin_gas_danger)
         form.addRow("Temp Baseline:", self.spin_temp_base)
-        form.addRow("Temp Warning Limit:", self.spin_temp_warn)
+        form.addRow("Temp Warn Limit:", self.spin_temp_warn)
         form.addRow("Temp Danger Limit:", self.spin_temp_danger)
         form.addRow("Humidity Baseline:", self.spin_hum_base)
-        form.addRow("Humidity Warning Limit:", self.spin_hum_warn)
+        form.addRow("Humidity Warn Limit:", self.spin_hum_warn)
         form.addRow("Humidity Danger Limit:", self.spin_hum_danger)
         self.spin_stale = self._make_spin(5.0, 300.0, 5.0,
                                          float(self.qsettings.value("sensor/stale_seconds", 15.0)), " s")
@@ -1839,6 +1957,10 @@ class AirMonitorApp(QMainWindow):
         drawer_layout.addWidget(scroll)
         return drawer
 
+    def _drawer_target_width(self) -> int:
+        avail_w = self.width() if self.width() > 0 else 1024
+        return max(240, min(330, int(avail_w * 0.34)))
+
     @staticmethod
     def _make_spin(min_v, max_v, step, val, suffix):
         sb = QDoubleSpinBox()
@@ -1851,18 +1973,20 @@ class AirMonitorApp(QMainWindow):
     @staticmethod
     def _make_kpi_card(title: str, value: str, accent_hex: str):
         card = QFrame()
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         card.setStyleSheet(
             f"QFrame {{ background-color: #141B29; border: 1px solid #2A3447; "
             f"border-left: 4px solid {accent_hex}; border-radius: 8px; }}"
         )
         v = QVBoxLayout(card)
-        v.setContentsMargins(12, 8, 12, 8)
+        v.setContentsMargins(10, 6, 10, 6)
         v.setSpacing(2)
         t_lbl = QLabel(title)
         t_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; border: none;")
         v_lbl = QLabel(value)
         v_lbl.setObjectName("KpiValue")
-        v_lbl.setStyleSheet("color: #F8FAFC; font-size: 15px; font-weight: 800; border: none;")
+        v_lbl.setWordWrap(True)
+        v_lbl.setStyleSheet("color: #F8FAFC; font-size: 13px; font-weight: 800; border: none;")
         v.addWidget(t_lbl)
         v.addWidget(v_lbl)
         return card
@@ -1872,7 +1996,7 @@ class AirMonitorApp(QMainWindow):
         lbl = card.findChild(QLabel, "KpiValue")
         if lbl:
             lbl.setText(text)
-            lbl.setStyleSheet(f"color: {color_hex}; font-size: 15px; font-weight: 800; border: none;")
+            lbl.setStyleSheet(f"color: {color_hex}; font-size: 13px; font-weight: 800; border: none;")
 
     # ---------------- Navigation & Hamburger Drawer Actions ----------------
     def _switch_page(self, index: int):
@@ -1890,12 +2014,13 @@ class AirMonitorApp(QMainWindow):
 
     def _toggle_drawer(self):
         opening = self.drawer.maximumWidth() == 0
+        target_w = self._drawer_target_width()
         if hasattr(self, "drawer_animation"):
             self.drawer_animation.stop()
         self.drawer_animation = QPropertyAnimation(self.drawer, b"maximumWidth")
-        self.drawer_animation.setDuration(260)
-        self.drawer_animation.setStartValue(0 if opening else 340)
-        self.drawer_animation.setEndValue(340 if opening else 0)
+        self.drawer_animation.setDuration(240)
+        self.drawer_animation.setStartValue(0 if opening else self.drawer.maximumWidth())
+        self.drawer_animation.setEndValue(target_w if opening else 0)
         self.drawer_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.drawer.setVisible(True)
         if not opening:
@@ -2039,13 +2164,13 @@ class AirMonitorApp(QMainWindow):
             self.conn_pill.setText(f"● {label_text or 'ONLINE'}")
             self.conn_pill.setStyleSheet(
                 "background-color: #064E3B; color: #6EE7B7; border: 1px solid #059669; "
-                "border-radius: 12px; padding: 4px 12px; font-weight: 700; font-size: 12px;"
+                "border-radius: 12px; padding: 3px 10px; font-weight: 700; font-size: 11px;"
             )
         else:
             self.conn_pill.setText(f"● {label_text or 'OFFLINE'}")
             self.conn_pill.setStyleSheet(
                 "background-color: #3F1D24; color: #FCA5A5; border: 1px solid #991B1B; "
-                "border-radius: 12px; padding: 4px 12px; font-weight: 700; font-size: 12px;"
+                "border-radius: 12px; padding: 3px 10px; font-weight: 700; font-size: 11px;"
             )
             self._set_kpi_value(self.kpi_gas, "OFFLINE", "#EF4444")
             self._set_kpi_value(self.kpi_temp, "OFFLINE", "#EF4444")
@@ -2377,7 +2502,7 @@ class AirMonitorApp(QMainWindow):
             if avg is None:
                 return "Avg -- | Min -- | Max --"
             return f"Avg {avg:.2f} | Min {mn:.2f} | Max {mx:.2f}"
-        self._set_kpi_value(self.stats_temp, fmt(telemetry, "temp").replace(" | ", "°C | ").replace("Max ", "Max ") + "°C", "#F97316")
+        self._set_kpi_value(self.stats_temp, fmt(telemetry, "temp").replace(" | ", "°C | ") + "°C", "#F97316")
         self._set_kpi_value(self.stats_hum, fmt(telemetry, "hum").replace(" | ", "% | ") + "%", "#10B981")
         self._set_kpi_value(self.stats_gas, fmt(telemetry, "gas").replace(" | ", "V | ") + "V", "#38BDF8")
         total = alerts["total"] if alerts and alerts["total"] is not None else 0
@@ -2774,6 +2899,7 @@ class AirMonitorApp(QMainWindow):
 
             for col_idx, item in enumerate(items):
                 self.alerts_table.setItem(row_idx, col_idx, item)
+        self.alerts_table.resizeColumnsToContents()
 
     def _clear_warning_alerts(self):
         answer = QMessageBox.question(
@@ -2808,6 +2934,9 @@ class AirMonitorApp(QMainWindow):
 
 
 if __name__ == "__main__":
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     window = AirMonitorApp()
     window.show()
