@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Air Quality & Environmental Telemetry Monitor (PyQt6 + MQTT + SQLite)
-- Page 1: Real-time Windows Task Manager-style rolling line charts with shaded fill,
+- Page 1: Real-time Dynamic rolling line charts with shaded fill,
           dynamic Y-axis auto-zoom (minimum ceiling + smooth spike headroom/recovery),
           and live offline status handling.
 - Page 2: Historical daily analysis from SQLite with date dropdown and 3 hourly charts
@@ -331,6 +331,21 @@ class DatabaseManager:
             conn.close()
             return [r["date_str"] for r in rows]
 
+    def get_telemetry_for_date(self, date_str: str):
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT ts_iso, temp, humidity, gas_voltage
+                FROM telemetry_logs
+                WHERE date_str = ?
+                ORDER BY ts_iso ASC, id ASC
+                """,
+                (date_str,),
+            ).fetchall()
+            conn.close()
+        return rows
+    
     def get_hourly_aggregates(self, date_str: str):
         """Returns 24-hour buckets (0..23) with average values per hour (None if no data)."""
         with self._lock:
@@ -648,11 +663,11 @@ class MqttBridge(QObject):
 
 
 # ==============================================================================
-# Custom Widget 1: Task Manager-Style Dynamic Auto-Scaling Rolling Graph
+# Custom Widget 1:  Dynamic Auto-Scaling Rolling Graph
 # ==============================================================================
-class TaskManagerChart(QWidget):
+class RealTimeTrendGraph(QWidget):
     """
-    Windows Task Manager-style rolling time-series line graph with:
+    Dynamic rolling time-series line graph with:
     - Shaded gradient fill beneath the curve
     - Dynamic Y-axis auto-scaling:
         * Zooms in around subtle fluctuations (respecting `min_span` so noise isn't over-amplified)
@@ -694,6 +709,7 @@ class TaskManagerChart(QWidget):
         self._hover_pos = None
         self._plot_rect = None
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
         self.setMinimumHeight(150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -1007,6 +1023,7 @@ class TaskManagerChart(QWidget):
 # Custom Widget 2: Hourly Historical Chart (Bar or Line across 00..23 Hours)
 # ==============================================================================
 class HourlyHistoryChart(QWidget):
+    
     def __init__(
         self,
         title: str,
@@ -1020,20 +1037,37 @@ class HourlyHistoryChart(QWidget):
         self.title = title
         self.unit = unit
         self.accent = QColor(accent_hex)
-        self.mode = mode  # "line" or "bar"
+        self.mode = mode
         self.hard_min = hard_min
         self.hourly_values = [None] * 24
+        self.series_points = []  # List of (hour_float, value, ts_label) tuples
         self.view_start = 0.0
         self.view_end = 24.0
         self._hover_pos = None
         self._plot_rect = None
         self._drag_pos = None
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMinimumHeight(155)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_hourly_values(self, values_24):
         self.hourly_values = values_24
+        self.reset_zoom()
+        self.update()
+
+    def set_series_points(self, points):
+        ordered = sorted(points, key=lambda item: item[0])
+        cleaned = []
+        max_hr = -1.0
+        for hr_f, val, ts_lbl in ordered:
+            if val is None or math.isnan(val) or math.isinf(val):
+                continue
+            if hr_f < max_hr:
+                hr_f = max_hr
+            max_hr = hr_f
+            cleaned.append((hr_f, float(val), ts_lbl))
+        self.series_points = cleaned
         self.reset_zoom()
         self.update()
 
@@ -1043,14 +1077,35 @@ class HourlyHistoryChart(QWidget):
         self.update()
 
     def wheelEvent(self, event):
-        span = max(2.0, self.view_end - self.view_start)
-        factor = 0.8 if event.angleDelta().y() > 0 else 1.25
-        new_span = max(2.0, min(24.0, span * factor))
-        center = (self.view_start + self.view_end) / 2.0
-        self.view_start = max(0.0, center - new_span / 2.0)
-        self.view_end = min(24.0, self.view_start + new_span)
-        if self.view_end == 24.0:
-            self.view_start = max(0.0, 24.0 - new_span)
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            return
+        span = max(0.25, self.view_end - self.view_start)
+        factor = 0.8 if delta_y > 0 else 1.25
+        new_span = max(0.25, min(24.0, span * factor))
+
+        pos = event.position()
+        if self._plot_rect and self._plot_rect.width() > 0 and self._plot_rect.contains(pos):
+            ratio = (pos.x() - self._plot_rect.left()) / self._plot_rect.width()
+            ratio = max(0.0, min(1.0, ratio))
+        else:
+            ratio = 0.5
+
+        anchor_hr = self.view_start + ratio * span
+        new_start = anchor_hr - ratio * new_span
+        new_end = new_start + new_span
+
+        if new_start < 0.0:
+            new_start = 0.0
+            new_end = min(24.0, new_span)
+        if new_end > 24.0:
+            new_end = 24.0
+            new_start = max(0.0, 24.0 - new_span)
+
+        self.view_start = new_start
+        self.view_end = new_end
+        self._hover_pos = pos if (self._plot_rect and self._plot_rect.contains(pos)) else None
+        event.accept()
         self.update()
 
     def mousePressEvent(self, event):
@@ -1132,71 +1187,77 @@ class HourlyHistoryChart(QWidget):
         painter.setPen(QPen(QColor("#232D42"), _scaled_px(1.0, s)))
         painter.setBrush(QColor("#0E1420"))
         painter.drawRect(plot_rect)
+      
+        if self.mode == "bar":
+            bar_items = [
+                (float(hr) + 0.5, val, f"{hr:02d}:00")
+                for hr, val in enumerate(self.hourly_values)
+                if val is not None and self.view_start <= (hr + 0.5) <= self.view_end
+            ]
+            if not bar_items:
+                empty_msg = (
+                    "No SQLite telemetry recorded for selected date"
+                    if not any(v is not None for v in self.hourly_values)
+                    else f"No telemetry in {self.view_start:05.2f}h – {self.view_end:05.2f}h window"
+                )
+                painter.setPen(QColor("#64748B"))
+                painter.setFont(title_font)
+                elided_empty = QFontMetrics(title_font).elidedText(
+                    empty_msg,
+                    Qt.TextElideMode.ElideRight,
+                    max(20, int(plot_rect.width() - _scaled_px(12, s))),
+                )
+                painter.drawText(plot_rect, Qt.AlignmentFlag.AlignCenter, elided_empty)
+                return
 
-        valid = [v for v in self.hourly_values if v is not None]
-        if not valid:
-            painter.setPen(QColor("#64748B"))
-            painter.setFont(title_font)
-            elided_empty = QFontMetrics(title_font).elidedText(
-                "No SQLite telemetry recorded for selected date",
-                Qt.TextElideMode.ElideRight,
-                max(20, int(plot_rect.width() - _scaled_px(12, s))),
-            )
-            painter.drawText(plot_rect, Qt.AlignmentFlag.AlignCenter, elided_empty)
-            return
+            vals = [val for _, val, _ in bar_items]
+            v_min = min(self.hard_min, min(vals))
+            v_max = max(vals)
+            if math.isclose(v_min, v_max):
+                v_max = v_min + 1.0
+            else:
+                pad = (v_max - v_min) * 0.15
+                v_max += pad
 
-        v_min = min(self.hard_min, min(valid)) if self.mode == "bar" else min(valid)
-        v_max = max(valid)
-        if math.isclose(v_min, v_max):
-            v_max = v_min + 1.0
-        else:
-            pad = (v_max - v_min) * 0.15
-            v_max += pad
-            if self.mode == "line":
-                v_min = max(self.hard_min, v_min - pad)
-
-        painter.setFont(tick_font)
-        for i in range(5):
-            frac = i / 4.0
-            y_pos = plot_rect.bottom() - frac * plot_rect.height()
-            painter.setPen(QPen(QColor("#1E293B"), _scaled_px(1.0, s)))
-            painter.drawLine(QPointF(plot_rect.left(), y_pos), QPointF(plot_rect.right(), y_pos))
-            val = v_min + frac * (v_max - v_min)
-            painter.setPen(QColor("#94A3B8"))
-            painter.drawText(
-                QRectF(_scaled_px(4, s), y_pos - tick_h * 0.5, y_label_w - _scaled_px(4, s), tick_h),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{val:.2f}",
-            )
-
-        visible_span = max(2.0, self.view_end - self.view_start)
-        slot_w = plot_rect.width() / visible_span
-        label_w = QFontMetrics(tick_font).horizontalAdvance("23h") + _scaled_px(8, s)
-        step_hr = 1 if slot_w >= label_w * 1.15 else (2 if slot_w >= label_w * 0.65 else 4)
-
-        for hr in range(24):
-            if hr < self.view_start or hr >= self.view_end:
-                continue
-            cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
-            if hr % step_hr == 0:
+            painter.setFont(tick_font)
+            for i in range(5):
+                frac = i / 4.0
+                y_pos = plot_rect.bottom() - frac * plot_rect.height()
+                painter.setPen(QPen(QColor("#1E293B"), _scaled_px(1.0, s)))
+                painter.drawLine(QPointF(plot_rect.left(), y_pos), QPointF(plot_rect.right(), y_pos))
+                val = v_min + frac * (v_max - v_min)
                 painter.setPen(QColor("#94A3B8"))
                 painter.drawText(
-                    QRectF(cx - label_w * 0.5, plot_rect.bottom() + _scaled_px(2, s), label_w, tick_h),
-                    Qt.AlignmentFlag.AlignCenter,
-                    f"{hr:02d}h",
+                    QRectF(_scaled_px(4, s), y_pos - tick_h * 0.5, y_label_w - _scaled_px(4, s), tick_h),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{val:.2f}",
                 )
 
-        def val_to_y(v):
-            ratio = (v - v_min) / (v_max - v_min)
-            return plot_rect.bottom() - max(0.0, min(1.0, ratio)) * plot_rect.height()
+            visible_span = max(0.5, self.view_end - self.view_start)
+            slot_w = plot_rect.width() / visible_span
+            label_w = QFontMetrics(tick_font).horizontalAdvance("23h") + _scaled_px(8, s)
+            step_hr = 1 if slot_w >= label_w * 1.15 else (2 if slot_w >= label_w * 0.65 else 4)
 
-        if self.mode == "bar":
-            bar_w = max(_scaled_px(3.0, s), slot_w * 0.62)
-            for hr, val in enumerate(self.hourly_values):
-                if val is None or hr < self.view_start or hr >= self.view_end:
+            for hr in range(24):
+                if hr < self.view_start or hr >= self.view_end:
                     continue
                 cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
-                top_y = val_to_y(val)
+                if hr % step_hr == 0:
+                    painter.setPen(QColor("#94A3B8"))
+                    painter.drawText(
+                        QRectF(cx - label_w * 0.5, plot_rect.bottom() + _scaled_px(2, s), label_w, tick_h),
+                        Qt.AlignmentFlag.AlignCenter,
+                        f"{hr:02d}h",
+                    )
+
+            def bar_val_to_y(v):
+                ratio = (v - v_min) / (v_max - v_min)
+                return plot_rect.bottom() - max(0.0, min(1.0, ratio)) * plot_rect.height()
+
+            bar_w = max(_scaled_px(3.0, s), slot_w * 0.62)
+            for hr_f, val, _ in bar_items:
+                cx = plot_rect.left() + (hr_f - self.view_start) * slot_w
+                top_y = bar_val_to_y(val)
                 bar_rect = QRectF(
                     cx - bar_w / 2.0,
                     top_y,
@@ -1222,18 +1283,195 @@ class HourlyHistoryChart(QWidget):
                         Qt.AlignmentFlag.AlignCenter,
                         f"{val:.1f}",
                     )
+
+            if self._hover_pos is not None:
+                hr_float = self.view_start + (self._hover_pos.x() - plot_rect.left()) / slot_w
+                hr = max(int(self.view_start), min(int(math.ceil(self.view_end)) - 1, int(round(hr_float - 0.5))))
+                value = self.hourly_values[hr] if 0 <= hr < 24 else None
+                cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
+                painter.setPen(QPen(QColor("#CBD5E1"), _scaled_px(1.0, s), Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(cx, plot_rect.top()), QPointF(cx, plot_rect.bottom()))
+                painter.drawLine(QPointF(plot_rect.left(), self._hover_pos.y()),
+                                 QPointF(plot_rect.right(), self._hover_pos.y()))
+                if value is not None:
+                    tooltip = f"{hr:02d}:00 | {value:.2f}{self.unit}"
+                    painter.setFont(tick_font)
+                    metrics = painter.fontMetrics()
+                    tw = min(plot_rect.width(), metrics.horizontalAdvance(tooltip) + _scaled_px(14, s))
+                    th = metrics.height() + _scaled_px(8, s)
+                    tx = min(plot_rect.right() - tw, max(plot_rect.left(), cx + _scaled_px(8, s)))
+                    ty = max(plot_rect.top(), self._hover_pos.y() - th - _scaled_px(6, s))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor("#020617"))
+                    painter.drawRoundedRect(QRectF(tx, ty, tw, th), _scaled_px(5, s), _scaled_px(5, s))
+                    painter.setPen(QColor("#F8FAFC"))
+                    painter.drawText(QRectF(tx + _scaled_px(4, s), ty, tw - _scaled_px(8, s), th),
+                                     Qt.AlignmentFlag.AlignCenter, tooltip)
+            return
+
+        visible_points = [
+            (hr_f, val, ts_lbl)
+            for hr_f, val, ts_lbl in self.series_points
+            if self.view_start <= hr_f <= self.view_end and val is not None
+        ]
+        if not visible_points:
+            empty_msg = (
+                "No SQLite telemetry recorded for selected date"
+                if not self.series_points
+                else f"No telemetry in {self.view_start:05.2f}h – {self.view_end:05.2f}h window"
+            )
+            painter.setPen(QColor("#64748B"))
+            painter.setFont(title_font)
+            elided_empty = QFontMetrics(title_font).elidedText(
+                empty_msg,
+                Qt.TextElideMode.ElideRight,
+                max(20, int(plot_rect.width() - _scaled_px(12, s))),
+            )
+            painter.drawText(plot_rect, Qt.AlignmentFlag.AlignCenter, elided_empty)
+            return
+
+        vals = [val for _, val, _ in visible_points]
+        v_min = min(vals)
+        v_max = max(vals)
+        if math.isclose(v_min, v_max):
+            v_max = v_min + 1.0
         else:
-            pts = []
-            for hr, val in enumerate(self.hourly_values):
-                if val is not None and self.view_start <= hr < self.view_end:
-                    cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
-                    pts.append(QPointF(cx, val_to_y(val)))
+            pad = (v_max - v_min) * 0.15
+            v_max += pad
+            v_min = max(self.hard_min, v_min - pad)
+
+        painter.setFont(tick_font)
+        for i in range(5):
+            frac = i / 4.0
+            y_pos = plot_rect.bottom() - frac * plot_rect.height()
+            painter.setPen(QPen(QColor("#1E293B"), _scaled_px(1.0, s)))
+            painter.drawLine(QPointF(plot_rect.left(), y_pos), QPointF(plot_rect.right(), y_pos))
+            val = v_min + frac * (v_max - v_min)
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRectF(_scaled_px(4, s), y_pos - tick_h * 0.5, y_label_w - _scaled_px(4, s), tick_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{val:.2f}",
+            )
+
+        visible_span = max(0.5, self.view_end - self.view_start)
+        slot_w = plot_rect.width() / visible_span
+        label_w = QFontMetrics(tick_font).horizontalAdvance("23:00") + _scaled_px(10, s)
+        step_hr = 1 if slot_w >= label_w * 1.15 else (2 if slot_w >= label_w * 0.65 else 4)
+
+        start_tick = int(math.floor(self.view_start))
+        end_tick = int(math.ceil(self.view_end))
+        for hr in range(start_tick, end_tick + 1):
+            if hr < 0 or hr > 24 or hr < self.view_start or hr > self.view_end:
+                continue
+            if hr % step_hr == 0:
+                x_tick = plot_rect.left() + (hr - self.view_start) * slot_w
+                painter.setPen(QPen(QColor("#1E293B"), _scaled_px(1.0, s)))
+                painter.drawLine(
+                    QPointF(x_tick, plot_rect.top()), QPointF(x_tick, plot_rect.bottom())
+                )
+                painter.setPen(QColor("#94A3B8"))
+                painter.drawText(
+                    QRectF(x_tick - label_w * 0.5, plot_rect.bottom() + _scaled_px(2, s), label_w, tick_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"{hr % 24:02d}:00",
+                )
+
+        def hr_to_x(hr_f):
+            return plot_rect.left() + (hr_f - self.view_start) * slot_w
+
+        def val_to_y(v):
+            ratio = (v - v_min) / (v_max - v_min)
+            return plot_rect.bottom() - max(0.0, min(1.0, ratio)) * plot_rect.height()
+
+        gap_threshold_hr = 0.5
+        segments = []
+        current_seg = []
+        prev_hr = None
+        for hr_f, val, ts_lbl in visible_points:
+            if prev_hr is not None and (hr_f - prev_hr) > gap_threshold_hr:
+                if current_seg:
+                    segments.append(current_seg)
+                current_seg = []
+            current_seg.append((hr_f, val, ts_lbl))
+            prev_hr = hr_f
+        if current_seg:
+            segments.append(current_seg)
+
+        def smooth_values(raw_vals, window=5):
+            if len(raw_vals) < 3:
+                return list(raw_vals)
+            half = window // 2
+            smoothed = []
+            for i in range(len(raw_vals)):
+                lo = max(0, i - half)
+                hi = min(len(raw_vals), i + half + 1)
+                smoothed.append(sum(raw_vals[lo:hi]) / (hi - lo))
+            smoothed[0] = raw_vals[0]
+            smoothed[-1] = raw_vals[-1]
+            return smoothed
+
+        def build_smooth_path(pts):
+            path = QPainterPath()
+            if not pts:
+                return path
+            path.moveTo(pts[0])
+            if len(pts) == 2:
+                mid_x = 0.5 * (pts[0].x() + pts[1].x())
+                mid_y = 0.5 * (pts[0].y() + pts[1].y())
+                path.quadTo(QPointF(mid_x, pts[0].y()), QPointF(mid_x, mid_y))
+                path.quadTo(QPointF(mid_x, pts[1].y()), pts[1])
+                return path
+
+            for i in range(len(pts) - 1):
+                p0 = pts[max(0, i - 1)]
+                p1 = pts[i]
+                p2 = pts[i + 1]
+                p3 = pts[min(len(pts) - 1, i + 2)]
+
+                dx12 = max(1.0, p2.x() - p1.x())
+                m1 = (p2.y() - p0.y()) / max(1.0, p2.x() - p0.x())
+                m2 = (p3.y() - p1.y()) / max(1.0, p3.x() - p1.x())
+
+                s1 = (p2.y() - p1.y()) / dx12
+                if i > 0:
+                    dx01 = max(1.0, p1.x() - p0.x())
+                    s0 = (p1.y() - p0.y()) / dx01
+                    if s0 * s1 <= 0:
+                        m1 = 0.0
+                if i + 2 < len(pts):
+                    dx23 = max(1.0, p3.x() - p2.x())
+                    s2 = (p3.y() - p2.y()) / dx23
+                    if s1 * s2 <= 0:
+                        m2 = 0.0
+
+                tension = min(0.35, dx12 / max(1.0, plot_rect.width()) * 6.0)
+                cp1 = QPointF(p1.x() + dx12 * tension, p1.y() + m1 * dx12 * tension)
+                cp2 = QPointF(p2.x() - dx12 * tension, p2.y() - m2 * dx12 * tension)
+
+                cp1.setY(max(plot_rect.top(), min(plot_rect.bottom(), cp1.y())))
+                cp2.setY(max(plot_rect.top(), min(plot_rect.bottom(), cp2.y())))
+                path.cubicTo(cp1, cp2, p2)
+            return path
+
+        all_drawn_pts = []
+        rendered_points = []
+        for seg in segments:
+            s_vals = smooth_values([v for _, v, _ in seg], window=5)
+            pts = [
+                QPointF(hr_to_x(seg[i][0]), val_to_y(s_vals[i]))
+                for i in range(len(seg))
+            ]
+            all_drawn_pts.extend(pts)
+            rendered_points.extend((seg[i][0], seg[i][1], s_vals[i], seg[i][2]) for i in range(len(seg)))
 
             if len(pts) >= 2:
+                curve_path = build_smooth_path(pts)
+
                 fill_path = QPainterPath()
                 fill_path.moveTo(pts[0].x(), plot_rect.bottom())
-                for pt in pts:
-                    fill_path.lineTo(pt)
+                fill_path.lineTo(pts[0])
+                fill_path.connectPath(curve_path)
                 fill_path.lineTo(pts[-1].x(), plot_rect.bottom())
                 fill_path.closeSubpath()
 
@@ -1246,41 +1484,89 @@ class HourlyHistoryChart(QWidget):
                 grad.setColorAt(1.0, c2)
                 painter.fillPath(fill_path, QBrush(grad))
 
-                line_path = QPainterPath()
-                line_path.moveTo(pts[0])
-                for pt in pts[1:]:
-                    line_path.lineTo(pt)
-                painter.setPen(QPen(self.accent, _scaled_px(2.2, s)))
-                painter.drawPath(line_path)
+                painter.setPen(QPen(self.accent, _scaled_px(2.0, s)))
+                painter.drawPath(curve_path)
+            elif len(pts) == 1:
+                painter.setBrush(self.accent)
+                painter.setPen(QPen(QColor("#0F172A"), _scaled_px(1.2, s)))
+                painter.drawEllipse(pts[0], _scaled_px(3.5, s), _scaled_px(3.5, s))
 
-            painter.setBrush(self.accent)
-            painter.setPen(QPen(QColor("#0F172A"), _scaled_px(1.5, s)))
-            for pt in pts:
-                painter.drawEllipse(pt, _scaled_px(4.0, s), _scaled_px(4.0, s))
+        def find_major_bend_points(pts, tol_px):
+            n = len(pts)
+            if n == 0:
+                return []
+            if n <= 2:
+                return list(pts)
 
-        if self._hover_pos is not None:
-            hr_float = self.view_start + (self._hover_pos.x() - plot_rect.left()) / slot_w
-            hr = max(int(self.view_start), min(int(math.ceil(self.view_end)) - 1, int(round(hr_float - 0.5))))
-            value = self.hourly_values[hr] if 0 <= hr < 24 else None
-            cx = plot_rect.left() + (hr - self.view_start + 0.5) * slot_w
+            def perp_dist(p, a, b):
+                dx = b.x() - a.x()
+                dy = b.y() - a.y()
+                denom = math.hypot(dx, dy)
+                if denom < 1e-6:
+                    return math.hypot(p.x() - a.x(), p.y() - a.y())
+                return abs(dy * p.x() - dx * p.y() + b.x() * a.y() - b.y() * a.x()) / denom
+
+            keep = [False] * n
+            keep[0] = True
+            keep[-1] = True
+            stack = [(0, n - 1)]
+            while stack:
+                start_i, end_i = stack.pop()
+                max_d = -1.0
+                max_i = -1
+                for i in range(start_i + 1, end_i):
+                    d = perp_dist(pts[i], pts[start_i], pts[end_i])
+                    if d > max_d:
+                        max_d = d
+                        max_i = i
+                if max_d > tol_px and max_i != -1:
+                    keep[max_i] = True
+                    stack.append((start_i, max_i))
+                    stack.append((max_i, end_i))
+
+            return [pts[i] for i in range(n) if keep[i]]
+
+        bend_tol_px = _scaled_px(4.5, s)
+        major_bends = []
+        idx_offset = 0
+        for seg in segments:
+            seg_pts = all_drawn_pts[idx_offset : idx_offset + len(seg)]
+            idx_offset += len(seg)
+            major_bends.extend(find_major_bend_points(seg_pts, bend_tol_px))
+
+        painter.setBrush(self.accent)
+        painter.setPen(QPen(QColor("#0F172A"), _scaled_px(1.2, s)))
+        for pt in major_bends:
+            painter.drawEllipse(pt, _scaled_px(3.2, s), _scaled_px(3.2, s))
+
+        if self._hover_pos is not None and rendered_points:
+            hover_hr = self.view_start + (self._hover_pos.x() - plot_rect.left()) / slot_w
+            nearest_hr, raw_val, smoothed_val, nearest_ts = min(
+                rendered_points, key=lambda item: abs(item[0] - hover_hr)
+            )
+            cx = hr_to_x(nearest_hr)
+            cy = val_to_y(smoothed_val)
             painter.setPen(QPen(QColor("#CBD5E1"), _scaled_px(1.0, s), Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(cx, plot_rect.top()), QPointF(cx, plot_rect.bottom()))
-            painter.drawLine(QPointF(plot_rect.left(), self._hover_pos.y()),
-                             QPointF(plot_rect.right(), self._hover_pos.y()))
-            if value is not None:
-                tooltip = f"{hr:02d}:00 | {value:.2f}{self.unit}"
-                painter.setFont(tick_font)
-                metrics = painter.fontMetrics()
-                tw = min(plot_rect.width(), metrics.horizontalAdvance(tooltip) + _scaled_px(14, s))
-                th = metrics.height() + _scaled_px(8, s)
-                tx = min(plot_rect.right() - tw, max(plot_rect.left(), cx + _scaled_px(8, s)))
-                ty = max(plot_rect.top(), self._hover_pos.y() - th - _scaled_px(6, s))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#020617"))
-                painter.drawRoundedRect(QRectF(tx, ty, tw, th), _scaled_px(5, s), _scaled_px(5, s))
-                painter.setPen(QColor("#F8FAFC"))
-                painter.drawText(QRectF(tx + _scaled_px(4, s), ty, tw - _scaled_px(8, s), th),
-                                 Qt.AlignmentFlag.AlignCenter, tooltip)
+            painter.drawLine(QPointF(plot_rect.left(), cy),
+                             QPointF(plot_rect.right(), cy))
+            painter.setPen(QPen(QColor("#FFFFFF"), _scaled_px(1.4, s)))
+            painter.setBrush(self.accent)
+            painter.drawEllipse(QPointF(cx, cy), _scaled_px(4.0, s), _scaled_px(4.0, s))
+
+            tooltip = f"{nearest_ts} | {raw_val:.2f}{self.unit}"
+            painter.setFont(tick_font)
+            metrics = painter.fontMetrics()
+            tw = min(plot_rect.width(), metrics.horizontalAdvance(tooltip) + _scaled_px(14, s))
+            th = metrics.height() + _scaled_px(8, s)
+            tx = min(plot_rect.right() - tw, max(plot_rect.left(), cx + _scaled_px(8, s)))
+            ty = max(plot_rect.top(), cy - th - _scaled_px(6, s))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#020617"))
+            painter.drawRoundedRect(QRectF(tx, ty, tw, th), _scaled_px(5, s), _scaled_px(5, s))
+            painter.setPen(QColor("#F8FAFC"))
+            painter.drawText(QRectF(tx + _scaled_px(4, s), ty, tw - _scaled_px(8, s), th),
+                             Qt.AlignmentFlag.AlignCenter, tooltip)
 
 
 # ==============================================================================
@@ -1366,9 +1652,6 @@ class AirMonitorApp(QMainWindow):
             self.hist_gas_chart, self.hist_temp_bar, self.hist_hum_chart,
         ):
             chart.update()
-
-    def _apply_dark_theme(self):
-        self._apply_theme("Dark")
 
     def _apply_theme(self, mode: str):
         if mode == "System":
@@ -1554,7 +1837,7 @@ class AirMonitorApp(QMainWindow):
 
         outer_vbox.addLayout(body_hbox, stretch=1)
 
-    # ---------------- Page 1: Real-Time Task Manager Graphs ----------------
+    # ---------------- Page 1: Real-Time Trend Graphs ----------------
     def _build_page1_live(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -1572,8 +1855,8 @@ class AirMonitorApp(QMainWindow):
             kpi_row.addWidget(card, idx // 2, idx % 2)
         layout.addLayout(kpi_row)
 
-        self.chart_gas = TaskManagerChart(
-            title="MQ-135 Gas Sensor Voltage (Dynamic Task-Manager Scale)",
+        self.chart_gas = RealTimeTrendGraph(
+            title="MQ-135 Gas Sensor Voltage",
             unit="V",
             accent_hex="#38BDF8",
             hard_min=0.0,
@@ -1581,7 +1864,7 @@ class AirMonitorApp(QMainWindow):
             min_span=0.25,
             max_points=90,
         )
-        self.chart_temp = TaskManagerChart(
+        self.chart_temp = RealTimeTrendGraph(
             title="Temperature (DHT22 — Dynamic Auto-Scale)",
             unit="°C",
             accent_hex="#F97316",
@@ -1590,7 +1873,7 @@ class AirMonitorApp(QMainWindow):
             min_span=2.0,
             max_points=90,
         )
-        self.chart_hum = TaskManagerChart(
+        self.chart_hum = RealTimeTrendGraph(
             title="Relative Humidity (DHT22 — Dynamic Auto-Scale)",
             unit="%",
             accent_hex="#10B981",
@@ -1613,6 +1896,8 @@ class AirMonitorApp(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMouseTracking(True)
+        scroll.viewport().setMouseTracking(True)
 
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -1679,7 +1964,7 @@ class AirMonitorApp(QMainWindow):
         layout.addLayout(stats_row)
 
         self.hist_gas_chart = HourlyHistoryChart(
-            title="MQ-135 Hourly Average Gas Voltage (00:00 – 23:00)",
+            title="MQ-135 Gas Voltage History (00:00 – 23:00)",
             unit="V",
             accent_hex="#38BDF8",
             mode="line",
@@ -1693,7 +1978,7 @@ class AirMonitorApp(QMainWindow):
             hard_min=0.0,
         )
         self.hist_hum_chart = HourlyHistoryChart(
-            title="Hourly Average Humidity Graph (% RH per Hour)",
+            title="Humidity History (% RH, 00:00 – 23:00)",
             unit="%",
             accent_hex="#10B981",
             mode="line",
@@ -2011,6 +2296,10 @@ class AirMonitorApp(QMainWindow):
             self._refresh_history_dates()
         elif index == 3:
             self._refresh_alerts_page()
+        elif index == 4:
+            now = datetime.now()
+            self.export_end_date.setDate(QDate(now.year, now.month, now.day))
+            self.export_end_time.setTime(QTime(now.hour, now.minute, now.second))
 
     def _toggle_drawer(self):
         opening = self.drawer.maximumWidth() == 0
@@ -2107,11 +2396,14 @@ class AirMonitorApp(QMainWindow):
         }
         gas_status = None
         if gas_v is not None:
-            if gas_v < 1.2:
+            g_base = self.settings["gas_baseline_v"]
+            g_warn = g_base + self.settings["gas_warn_delta_v"]
+            g_danger = g_base + self.settings["gas_danger_delta_v"]
+            if gas_v < g_base + 0.15:
                 gas_status = "GOOD"
-            elif gas_v < 2.0:
+            elif gas_v < g_warn:
                 gas_status = "MODERATE"
-            elif gas_v <= 2.4:
+            elif gas_v < g_danger:
                 gas_status = "POOR"
             else:
                 gas_status = "CRITICAL"
@@ -2202,7 +2494,7 @@ class AirMonitorApp(QMainWindow):
             gas_voltage=gas_v,
         )
 
-        # 2. Push into Task-Manager real-time charts (nulls safely handled as None)
+        # 2. Push into dynamic real-time charts (nulls safely handled as None)
         self.chart_gas.push_value(gas_v)
         self.chart_temp.push_value(temp)
         self.chart_hum.push_value(hum)
@@ -2348,9 +2640,7 @@ class AirMonitorApp(QMainWindow):
             elif hum >= self.settings["hum_warn_pct"]:
                 participants["Humidity"] = "Warning"
         if gas is not None:
-            if gas > 2.2:
-                participants["Gas"] = "Danger"
-            elif gas >= self.settings["gas_baseline_v"] + self.settings["gas_danger_delta_v"]:
+            if gas >= self.settings["gas_baseline_v"] + self.settings["gas_danger_delta_v"]:
                 participants["Gas"] = "Danger"
             elif gas >= self.settings["gas_baseline_v"] + self.settings["gas_warn_delta_v"]:
                 participants["Gas"] = "Warning"
@@ -2449,8 +2739,8 @@ class AirMonitorApp(QMainWindow):
     def _set_history_zoom(self, factor: float):
         charts = (self.hist_gas_chart, self.hist_temp_bar, self.hist_hum_chart)
         for chart in charts:
-            span = max(2.0, chart.view_end - chart.view_start)
-            new_span = max(2.0, min(24.0, span * factor))
+            span = max(0.5, chart.view_end - chart.view_start)
+            new_span = max(0.5, min(24.0, span * factor))
             center = (chart.view_start + chart.view_end) / 2.0
             chart.view_start = max(0.0, center - new_span / 2.0)
             chart.view_end = min(24.0, chart.view_start + new_span)
@@ -2465,9 +2755,14 @@ class AirMonitorApp(QMainWindow):
         self._update_range_label()
 
     def _update_range_label(self):
-        start = int(round(self.hist_gas_chart.view_start))
-        end = int(round(self.hist_gas_chart.view_end))
-        self.range_lbl.setText(f"Viewing: {start:02d}:00 → {end:02d}:00")
+        def fmt_hr(hr_f: float) -> str:
+            total_mins = int(round(hr_f * 60))
+            hrs, mins = divmod(min(24 * 60, max(0, total_mins)), 60)
+            return "24:00" if hrs == 24 else f"{hrs:02d}:{mins:02d}"
+
+        self.range_lbl.setText(
+            f"Viewing: {fmt_hr(self.hist_gas_chart.view_start)} → {fmt_hr(self.hist_gas_chart.view_end)}"
+        )
 
     # ---------------- Page 2 & Page 4 SQLite Refresh Helpers ----------------
     def _refresh_history_dates(self):
@@ -2488,9 +2783,32 @@ class AirMonitorApp(QMainWindow):
         hum_vals = [hourly[h]["avg_hum"] for h in range(24)]
         total_samples = sum(hourly[h]["count"] for h in range(24))
 
+        rows = self.db.get_telemetry_for_date(date_str)
+        gas_points = []
+        temp_points = []
+        hum_points = []
+        for row in rows:
+            ts_str = row["ts_iso"]
+            try:
+                dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+                hr_float = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
+                time_lbl = dt.strftime("%H:%M:%S")
+            except ValueError:
+                continue
+            if row["gas_voltage"] is not None:
+                gas_points.append((hr_float, float(row["gas_voltage"]), time_lbl))
+            if row["temp"] is not None:
+                temp_points.append((hr_float, float(row["temp"]), time_lbl))
+            if row["humidity"] is not None:
+                hum_points.append((hr_float, float(row["humidity"]), time_lbl))
+
         self.hist_gas_chart.set_hourly_values(gas_vals)
         self.hist_temp_bar.set_hourly_values(temp_vals)
         self.hist_hum_chart.set_hourly_values(hum_vals)
+        self.hist_gas_chart.set_series_points(gas_points)
+        self.hist_temp_bar.set_series_points(temp_points)
+        self.hist_hum_chart.set_series_points(hum_points)
+
         self.hist_summary_lbl.setText(
             f"Date: {date_str}  |  Total stored JSON packets: {total_samples}"
         )
