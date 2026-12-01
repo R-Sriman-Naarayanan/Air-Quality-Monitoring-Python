@@ -7,8 +7,8 @@ Air Quality & Environmental Telemetry Monitor (PyQt6 + MQTT + SQLite)
 - Page 2: Historical daily analysis from SQLite with date dropdown and 3 hourly charts
           (MQ-135 Gas, Temperature, Humidity divided by hour 00..23).
 - Page 3: Direct terminal-style live MQTT & system log viewer for verification.
-- Page 4: Threshold Violation / Alert Log (Warning & Danger events stored in SQLite)
-          with top summary KPI cards.
+- Page 4: Threshold breach episodes with warning-only clearing and summary KPIs.
+- Page 5: Date/time-range telemetry exports and an all-alert episode analytics report.
 - Global Hamburger Menu Drawer: Edit reference baselines & thresholds (default MQ-135
           clean-air baseline = 1.13 V / 3.30 V, raw ~1402) with Reset to Defaults.
 """
@@ -33,6 +33,7 @@ from PyQt6.QtCore import (
     QRectF,
     QDate,
     QTime,
+    QSize,
     QSettings,
     QPropertyAnimation,
     QEasingCurve,
@@ -68,6 +69,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -97,6 +99,7 @@ DEFAULT_BASELINES = {
 }
 
 OFFLINE_TIMEOUT_SEC = 7.0  # Marks device offline if no packet received in 7s
+ALERT_EPISODE_GAP_SEC = 30  # Legacy alerts closer than this belong to one breach
 
 
 # ==============================================================================
@@ -138,7 +141,7 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS idx_telemetry_date ON telemetry_logs(date_str)"
             )
 
-            # Table 2: Threshold crossings (Warning & Danger events)
+            # Table 2: Warning and danger breach episodes.
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS threshold_alerts (
@@ -154,6 +157,20 @@ class DatabaseManager:
                 )
                 """
             )
+            alert_columns = {
+                row["name"] for row in cur.execute("PRAGMA table_info(threshold_alerts)").fetchall()
+            }
+            if "end_ts" not in alert_columns:
+                cur.execute("ALTER TABLE threshold_alerts ADD COLUMN end_ts TEXT")
+                cur.execute("UPDATE threshold_alerts SET end_ts = ts_iso")
+            if "sample_count" not in alert_columns:
+                cur.execute(
+                    "ALTER TABLE threshold_alerts ADD COLUMN sample_count INTEGER NOT NULL DEFAULT 1"
+                )
+            if "episode_managed" not in alert_columns:
+                cur.execute(
+                    "ALTER TABLE threshold_alerts ADD COLUMN episode_managed INTEGER NOT NULL DEFAULT 0"
+                )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_alerts_ts ON threshold_alerts(ts_iso DESC)"
             )
@@ -218,14 +235,16 @@ class DatabaseManager:
         threshold: float,
         unit: str,
         message: str,
+        active: bool = False,
     ):
         with self._lock:
             conn = self._connect()
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO threshold_alerts
-                (ts_iso, date_str, sensor, severity, value, threshold, unit, message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (ts_iso, date_str, sensor, severity, value, threshold, unit, message,
+                 end_ts, sample_count, episode_managed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
                 """,
                 (
                     ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -236,10 +255,55 @@ class DatabaseManager:
                     round(threshold, 3),
                     unit,
                     message,
+                    None if active else ts.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+            conn.commit()
+            alert_id = cursor.lastrowid
+            conn.close()
+        return alert_id
+
+    def update_alert_episode(
+        self, alert_id: int, ts: datetime, severity: str, value: float,
+        threshold: float, unit: str, message: str,
+    ):
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                UPDATE threshold_alerts
+                SET severity = ?, value = ?, threshold = ?, unit = ?, message = ?,
+                    end_ts = ?, sample_count = sample_count + 1
+                WHERE id = ?
+                """,
+                (
+                    severity, round(value, 3), round(threshold, 3), unit, message,
+                    ts.strftime("%Y-%m-%d %H:%M:%S"), alert_id,
                 ),
             )
             conn.commit()
             conn.close()
+
+    def close_alert_episode(self, alert_id: int, ts: datetime):
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                "UPDATE threshold_alerts SET end_ts = ? WHERE id = ?",
+                (ts.strftime("%Y-%m-%d %H:%M:%S"), alert_id),
+            )
+            conn.commit()
+            conn.close()
+
+    def clear_warning_alerts(self):
+        with self._lock:
+            conn = self._connect()
+            cursor = conn.execute(
+                "DELETE FROM threshold_alerts WHERE severity = 'WARNING'"
+            )
+            deleted = cursor.rowcount
+            conn.commit()
+            conn.close()
+        return deleted
 
     def get_available_dates(self):
         with self._lock:
@@ -308,27 +372,68 @@ class DatabaseManager:
             conn.close()
         return rows
 
-    def get_alerts_and_summary(self, limit: int = 250):
+    def get_alerts_and_summary(self, limit=250):
         with self._lock:
             conn = self._connect()
-            summary_rows = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT sensor, severity, COUNT(*) AS cnt
+                SELECT id, ts_iso, COALESCE(end_ts, ts_iso) AS end_ts,
+                       COALESCE(sample_count, 1) AS sample_count, sensor, severity,
+                       value, threshold, unit, message, COALESCE(episode_managed, 0) AS episode_managed
                 FROM threshold_alerts
-                GROUP BY sensor, severity
+                ORDER BY ts_iso ASC, id ASC
                 """
-            ).fetchall()
-            alert_rows = conn.execute(
-                """
-                SELECT ts_iso, sensor, severity, value, threshold, unit, message
-                FROM threshold_alerts
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
             ).fetchall()
             conn.close()
-        return summary_rows, alert_rows
+
+        severity_rank = {"WARNING": 1, "DANGER": 2}
+        episodes = []
+        legacy_by_sensor = {}
+        for row in rows:
+            episode = dict(row)
+            episode["sample_count"] = int(episode["sample_count"] or 1)
+            timestamp = datetime.strptime(episode["ts_iso"], "%Y-%m-%d %H:%M:%S")
+            active_legacy = legacy_by_sensor.get(episode["sensor"])
+
+            if episode["episode_managed"]:
+                legacy_by_sensor.pop(episode["sensor"], None)
+                episodes.append(episode)
+                continue
+
+            if active_legacy is not None:
+                previous = datetime.strptime(
+                    active_legacy["_last_ts"], "%Y-%m-%d %H:%M:%S"
+                )
+                gap = (timestamp - previous).total_seconds()
+                if 0 <= gap <= ALERT_EPISODE_GAP_SEC:
+                    active_legacy["_last_ts"] = episode["ts_iso"]
+                    active_legacy["end_ts"] = episode["end_ts"]
+                    active_legacy["sample_count"] += episode["sample_count"]
+                    if severity_rank.get(episode["severity"], 0) > severity_rank.get(
+                        active_legacy["severity"], 0
+                    ):
+                        for key in ("severity", "value", "threshold", "unit", "message"):
+                            active_legacy[key] = episode[key]
+                    continue
+
+            episode["_last_ts"] = episode["ts_iso"]
+            legacy_by_sensor[episode["sensor"]] = episode
+            episodes.append(episode)
+
+        episodes.sort(key=lambda episode: (episode["ts_iso"], episode["id"]), reverse=True)
+        counts = {}
+        for episode in episodes:
+            key = (episode["sensor"], episode["severity"])
+            counts[key] = counts.get(key, 0) + 1
+        summary_rows = [
+            {"sensor": sensor, "severity": severity, "cnt": count}
+            for (sensor, severity), count in counts.items()
+        ]
+        if limit is not None:
+            episodes = episodes[:limit]
+        for episode in episodes:
+            episode.pop("_last_ts", None)
+        return summary_rows, episodes
 
     def get_statistics(self, date_str: str):
         with self._lock:
@@ -1128,18 +1233,18 @@ class AirMonitorApp(QMainWindow):
         self.last_packet_time = 0.0
         self.device_online = False
         self.previous_values = {"temp": None, "humidity": None, "gas": None}
-        self.sensor_history = {"temp": deque(maxlen=10), "humidity": deque(maxlen=10),
-                               "gas": deque(maxlen=10)}
+        self.last_sensor_values = {"temp": None, "humidity": None, "gas": None}
+        self.active_alert_episodes = {}
+        self.alerts_seen_this_packet = set()
+        self.cleared_active_warning_sensors = set()
+        self.stale_alert_id = None
         self.active_incident = None
         self.last_incident_logged = 0.0
-
-        # Cooldown tracking so a sustained breach logs cleanly without flooding 100 rows/sec
-        self.last_alert_logged = {}
 
         self._apply_theme(self.theme_mode)
         self._build_ui()
         self._sync_baselines_to_charts()
-        self._switch_page(max(0, min(3, self.last_page)))
+        self._switch_page(max(0, min(4, self.last_page)))
 
         # Start MQTT subscriber
         self.mqtt = MqttBridge(MQTT_BROKER, MQTT_PORT)
@@ -1299,6 +1404,7 @@ class AirMonitorApp(QMainWindow):
             "2. Recorded Hourly",
             "3. Terminal Logs",
             "4. Threshold Alerts",
+            "5. Export Reports",
         ]
         for idx, label in enumerate(nav_titles):
             btn = QPushButton(label)
@@ -1337,6 +1443,7 @@ class AirMonitorApp(QMainWindow):
         self.pages.addWidget(self._build_page2_history())
         self.pages.addWidget(self._build_page3_terminal())
         self.pages.addWidget(self._build_page4_alerts())
+        self.pages.addWidget(self._build_page5_exports())
         body_hbox.addWidget(self.pages, stretch=1)
 
         # Hamburger Menu Drawer (Collapsed by default)
@@ -1435,38 +1542,6 @@ class AirMonitorApp(QMainWindow):
         controls.addStretch()
         layout.addLayout(controls)
 
-        export_row = QHBoxLayout()
-        export_row.addWidget(QLabel("From:"))
-        self.export_start_date = QDateEdit(QDate.currentDate())
-        self.export_start_date.setCalendarPopup(True)
-        self.export_start_date.setDisplayFormat("yyyy-MM-dd")
-        self.export_start_date.setMaximumDate(QDate.currentDate())
-        self.export_start_time = QTimeEdit()
-        self.export_start_time.setDisplayFormat("HH:mm:ss")
-        self.export_start_time.setTime(QTime(0, 0, 0))
-        export_row.addWidget(self.export_start_date)
-        export_row.addWidget(self.export_start_time)
-        export_row.addWidget(QLabel("To:"))
-        self.export_end_date = QDateEdit(QDate.currentDate())
-        self.export_end_date.setCalendarPopup(True)
-        self.export_end_date.setDisplayFormat("yyyy-MM-dd")
-        self.export_end_date.setMaximumDate(QDate.currentDate())
-        self.export_end_time = QTimeEdit()
-        self.export_end_time.setDisplayFormat("HH:mm:ss")
-        self.export_end_time.setTime(datetime.now().time().replace(microsecond=0))
-        export_row.addWidget(self.export_end_date)
-        export_row.addWidget(self.export_end_time)
-        export_row.addStretch()
-        export_logs_btn = QPushButton("Export Raw Logs PDF")
-        export_logs_btn.setObjectName("PrimaryBtn")
-        export_logs_btn.clicked.connect(self._export_raw_logs_pdf)
-        export_graphs_btn = QPushButton("Export Graphs PDF")
-        export_graphs_btn.setObjectName("PrimaryBtn")
-        export_graphs_btn.clicked.connect(self._export_graphs_pdf)
-        export_row.addWidget(export_logs_btn)
-        export_row.addWidget(export_graphs_btn)
-        layout.addLayout(export_row)
-
         zoom_row = QHBoxLayout()
         zoom_in = QPushButton("Zoom In")
         zoom_out = QPushButton("Zoom Out")
@@ -1557,9 +1632,9 @@ class AirMonitorApp(QMainWindow):
 
         # Top Summary Cards
         summary_row = QHBoxLayout()
-        self.sum_total_card = self._make_kpi_card("Total Threshold Events", "0", "#38BDF8")
-        self.sum_warn_card = self._make_kpi_card("Total Warnings", "0", "#F59E0B")
-        self.sum_danger_card = self._make_kpi_card("Total Dangers", "0", "#EF4444")
+        self.sum_total_card = self._make_kpi_card("Total Breach Episodes", "0", "#38BDF8")
+        self.sum_warn_card = self._make_kpi_card("Warning Episodes", "0", "#F59E0B")
+        self.sum_danger_card = self._make_kpi_card("Danger Episodes", "0", "#EF4444")
         self.sum_breakdown_card = self._make_kpi_card("Sensor Breakdown", "Gas: 0 | Temp: 0 | Hum: 0", "#A855F7")
         for c in (
             self.sum_total_card,
@@ -1571,19 +1646,23 @@ class AirMonitorApp(QMainWindow):
         layout.addLayout(summary_row)
 
         header_row = QHBoxLayout()
-        lbl = QLabel("Recorded Warning & Danger Threshold Crossings (SQLite: threshold_alerts)")
+        lbl = QLabel("Threshold breach episodes (repeated samples grouped into one event)")
         lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #CBD5E1;")
         refresh_alerts_btn = QPushButton("Refresh Alert Log")
         refresh_alerts_btn.setObjectName("PrimaryBtn")
         refresh_alerts_btn.clicked.connect(self._refresh_alerts_page)
+        clear_warnings_btn = QPushButton("Clear All Warnings")
+        clear_warnings_btn.setObjectName("SecondaryBtn")
+        clear_warnings_btn.clicked.connect(self._clear_warning_alerts)
         header_row.addWidget(lbl)
         header_row.addStretch()
         header_row.addWidget(refresh_alerts_btn)
+        header_row.addWidget(clear_warnings_btn)
         layout.addLayout(header_row)
 
-        self.alerts_table = QTableWidget(0, 6)
+        self.alerts_table = QTableWidget(0, 7)
         self.alerts_table.setHorizontalHeaderLabels(
-            ["Timestamp", "Sensor", "Severity", "Measured Value", "Threshold", "Details"]
+            ["Breach Start", "Sensor", "Severity", "Measured Value", "Threshold", "Samples", "Breach Interval / Details"]
         )
         self.alerts_table.setAlternatingRowColors(True)
         self.alerts_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -1591,6 +1670,69 @@ class AirMonitorApp(QMainWindow):
         self.alerts_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.alerts_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.alerts_table, stretch=1)
+        return page
+
+    def _build_page5_exports(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(18)
+
+        title = QLabel("Export Reports")
+        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #38BDF8;")
+        layout.addWidget(title)
+        description = QLabel(
+            "Choose a date and time range for telemetry exports. Threshold alert reports include "
+            "all recorded breach episodes and their duration/sample analytics."
+        )
+        description.setWordWrap(True)
+        description.setStyleSheet("color: #94A3B8; font-size: 13px;")
+        layout.addWidget(description)
+
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("From:"))
+        self.export_start_date = QDateEdit(QDate.currentDate())
+        self.export_start_date.setCalendarPopup(True)
+        self.export_start_date.setDisplayFormat("yyyy-MM-dd")
+        self.export_start_date.setMaximumDate(QDate.currentDate())
+        self.export_start_time = QTimeEdit(QTime(0, 0, 0))
+        self.export_start_time.setDisplayFormat("HH:mm:ss")
+        range_row.addWidget(self.export_start_date)
+        range_row.addWidget(self.export_start_time)
+        range_row.addSpacing(12)
+        range_row.addWidget(QLabel("To:"))
+        self.export_end_date = QDateEdit(QDate.currentDate())
+        self.export_end_date.setCalendarPopup(True)
+        self.export_end_date.setDisplayFormat("yyyy-MM-dd")
+        self.export_end_date.setMaximumDate(QDate.currentDate())
+        self.export_end_time = QTimeEdit(datetime.now().time().replace(microsecond=0))
+        self.export_end_time.setDisplayFormat("HH:mm:ss")
+        range_row.addWidget(self.export_end_date)
+        range_row.addWidget(self.export_end_time)
+        range_row.addStretch()
+        layout.addLayout(range_row)
+
+        button_grid = QGridLayout()
+        button_grid.setHorizontalSpacing(16)
+        button_grid.setVerticalSpacing(16)
+        exports = (
+            ("Export Raw Telemetry Logs PDF", QStyle.StandardPixmap.SP_FileIcon,
+             self._export_raw_logs_pdf),
+            ("Export Timeline Graphs PDF", QStyle.StandardPixmap.SP_ComputerIcon,
+             self._export_graphs_pdf),
+            ("Export All Threshold Alerts PDF", QStyle.StandardPixmap.SP_MessageBoxWarning,
+             self._export_all_alerts_pdf),
+        )
+        for index, (label, icon, callback) in enumerate(exports):
+            button = QPushButton(label)
+            button.setObjectName("PrimaryBtn")
+            button.setIcon(self.style().standardIcon(icon))
+            button.setIconSize(QSize(24, 24))
+            button.setMinimumHeight(64)
+            button.clicked.connect(callback)
+            button_grid.addWidget(button, index // 2, index % 2)
+        layout.addLayout(button_grid)
+        layout.addStretch()
         return page
 
     # ---------------- Hamburger Drawer: Reference Baselines & Reset ----------------
@@ -1647,16 +1789,10 @@ class AirMonitorApp(QMainWindow):
         form.addRow("Humidity Danger Limit:", self.spin_hum_danger)
         self.spin_stale = self._make_spin(5.0, 300.0, 5.0,
                                          float(self.qsettings.value("sensor/stale_seconds", 15.0)), " s")
-        self.spin_frozen = self._make_spin(2.0, 100.0, 1.0,
-                                           float(self.qsettings.value("sensor/frozen_samples", 5.0)), " samples")
         self.spin_stale.valueChanged.connect(
             lambda value: self.qsettings.setValue("sensor/stale_seconds", value)
         )
-        self.spin_frozen.valueChanged.connect(
-            lambda value: self.qsettings.setValue("sensor/frozen_samples", int(value))
-        )
         form.addRow("Stale Timeout:", self.spin_stale)
-        form.addRow("Frozen Sample Count:", self.spin_frozen)
 
         spin_settings = (
             (self.spin_gas_base, "gas_baseline_v"),
@@ -1835,17 +1971,44 @@ class AirMonitorApp(QMainWindow):
             self.settings["hum_danger_pct"],
         )
 
-    @staticmethod
-    def _aqi_status(gas_v):
-        if gas_v is None:
-            return "WAITING", "#A855F7"
-        if gas_v < 1.2:
-            return "GOOD", "#22C55E"
-        if gas_v < 2.0:
-            return "MODERATE", "#EAB308"
-        if gas_v <= 2.4:
-            return "POOR", "#EF4444"
-        return "CRITICAL", "#7F1D1D"
+    def _aqi_status(self, gas_v, humidity):
+        rank = {"GOOD": 0, "MODERATE": 1, "POOR": 2, "UNHEALTHY": 3, "CRITICAL": 4}
+        color = {
+            "GOOD": "#22C55E",
+            "MODERATE": "#EAB308",
+            "POOR": "#F97316",
+            "UNHEALTHY": "#EF4444",
+            "CRITICAL": "#7F1D1D",
+        }
+        gas_status = None
+        if gas_v is not None:
+            if gas_v < 1.2:
+                gas_status = "GOOD"
+            elif gas_v < 2.0:
+                gas_status = "MODERATE"
+            elif gas_v <= 2.4:
+                gas_status = "POOR"
+            else:
+                gas_status = "CRITICAL"
+
+        humidity_status = None
+        if humidity is not None:
+            if humidity < 20.0:
+                humidity_status = "POOR"
+            elif humidity < 30.0 or humidity > 65.0:
+                humidity_status = "MODERATE"
+            else:
+                humidity_status = "GOOD"
+            if humidity >= self.settings["hum_warn_pct"]:
+                humidity_status = "POOR"
+            if humidity >= self.settings["hum_danger_pct"]:
+                humidity_status = "UNHEALTHY"
+
+        known_statuses = [status for status in (gas_status, humidity_status) if status]
+        if not known_statuses:
+            return "WAITING", "#A855F7", gas_status, humidity_status
+        combined = max(known_statuses, key=rank.get)
+        return combined, color[combined], gas_status, humidity_status
 
     def _update_trend_kpi(self, card, metric: str, value: float, unit: str,
                           decimals: int = 1, raw_suffix: str = ""):
@@ -1891,6 +2054,9 @@ class AirMonitorApp(QMainWindow):
 
     def _handle_telemetry(self, data: dict, raw_json: str, ts_str: str):
         now_dt = datetime.now()
+        if self.stale_alert_id is not None:
+            self.db.close_alert_episode(self.stale_alert_id, now_dt)
+            self.stale_alert_id = None
         self.last_packet_time = time.time()
         if not self.device_online:
             self._set_online_state(True, "ONLINE")
@@ -1915,6 +2081,7 @@ class AirMonitorApp(QMainWindow):
         self.chart_gas.push_value(gas_v)
         self.chart_temp.push_value(temp)
         self.chart_hum.push_value(hum)
+        self.alerts_seen_this_packet = set()
 
         # 3. Update KPI cards & evaluate thresholds
         g_base = self.settings["gas_baseline_v"]
@@ -1925,15 +2092,6 @@ class AirMonitorApp(QMainWindow):
             delta_v = gas_v - g_base
             raw_txt = f" (ADC {gas_raw})" if gas_raw is not None else ""
             self._update_trend_kpi(self.kpi_gas, "gas", gas_v, " V", 2, raw_txt)
-            aqi_status, aqi_color = self._aqi_status(gas_v)
-            self._set_kpi_value(self.kpi_air_state, aqi_status, aqi_color)
-            if aqi_status in ("POOR", "UNHEALTHY", "CRITICAL"):
-                severity = "DANGER" if aqi_status in ("UNHEALTHY", "CRITICAL") else "WARNING"
-                threshold = 1.8 if severity == "DANGER" else 1.4
-                self._record_threshold_event(
-                    now_dt, "Air Quality", severity, gas_v, threshold, "V",
-                    f"Air quality classified as {aqi_status} at {gas_v:.2f}V",
-                )
 
             if gas_v >= g_danger:
                 self._record_threshold_event(
@@ -2008,46 +2166,52 @@ class AirMonitorApp(QMainWindow):
         else:
             self._set_kpi_value(self.kpi_hum, "NULL / SENSOR N/A", "#F59E0B")
 
+        aqi_status, aqi_color, gas_status, humidity_status = self._aqi_status(gas_v, hum)
+        self._set_kpi_value(
+            self.kpi_air_state,
+            f"{aqi_status} (Gas {gas_status or 'N/A'} / RH {humidity_status or 'N/A'})",
+            aqi_color,
+        )
+        if aqi_status in ("POOR", "UNHEALTHY", "CRITICAL"):
+            severity = "DANGER" if aqi_status in ("UNHEALTHY", "CRITICAL") else "WARNING"
+            event_value = gas_v if gas_v is not None else hum
+            event_unit = "V" if gas_v is not None else "% RH"
+            threshold = 2.0 if gas_v is not None else self.settings["hum_warn_pct"]
+            self._record_threshold_event(
+                now_dt, "Air Quality", severity, event_value, threshold, event_unit,
+                f"Combined air quality {aqi_status}: gas {gas_status or 'N/A'}, "
+                f"humidity {humidity_status or 'N/A'} ({hum if hum is not None else 'N/A'}% RH)",
+            )
+
         for metric, value in (("temp", temp), ("humidity", hum), ("gas", gas_v)):
             if value is not None:
-                self.sensor_history[metric].append(value)
-        self._evaluate_sensor_health(now_dt)
+                self.last_sensor_values[metric] = value
+        self._finish_alert_cycle(now_dt)
         self._evaluate_incident(now_dt)
 
-    def _evaluate_sensor_health(self, ts: datetime):
-        frozen_count = int(self.qsettings.value("sensor/frozen_samples", 5))
+    def _evaluate_stale_sensor(self, ts: datetime):
         stale_seconds = float(self.qsettings.value("sensor/stale_seconds", 15.0))
-        now = time.time()
-        names = {"temp": "Temperature", "humidity": "Humidity", "gas": "Gas Voltage"}
-        for metric, history in self.sensor_history.items():
-            if len(history) >= frozen_count and len(set(round(v, 6) for v in history)) == 1:
-                key = (f"{names[metric]} Sensor", "FROZEN")
-                if now - self.last_alert_logged.get(key, 0.0) >= 30.0:
-                    self.last_alert_logged[key] = now
-                    self.db.insert_alert(ts, f"{names[metric]} Sensor", "WARNING",
-                                         history[-1], 0.0, "", "Sensor FROZEN: value unchanged for "
-                                         f"{frozen_count} consecutive samples")
-                    self._append_terminal_log(
-                        f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [WARNING] "
-                        f"{names[metric]} Sensor: Frozen telemetry detected"
-                    )
-
-        if now - self.last_packet_time > stale_seconds and self.last_packet_time > 0:
-            key = ("Telemetry Sensor", "STALE")
-            if now - self.last_alert_logged.get(key, 0.0) >= 30.0:
-                self.last_alert_logged[key] = now
-                self.db.insert_alert(ts, "Telemetry Sensor", "WARNING", stale_seconds,
-                                     stale_seconds, "s", "Sensor STALE: no telemetry change received")
-                self._append_terminal_log(
-                    f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [WARNING] "
-                    "Telemetry Sensor: Stale data detected"
-                )
+        if (
+            self.last_packet_time > 0
+            and time.time() - self.last_packet_time > stale_seconds
+            and self.stale_alert_id is None
+        ):
+            self.stale_alert_id = self.db.insert_alert(
+                ts, "Telemetry Sensor", "WARNING", stale_seconds, stale_seconds, "s",
+                "Sensor STALE: no telemetry received", active=True,
+            )
+            self._append_terminal_log(
+                f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [WARNING] "
+                "Telemetry Sensor: Stale data detected"
+            )
+            if self.pages.currentIndex() == 3:
+                self._refresh_alerts_page()
 
     def _evaluate_incident(self, ts: datetime):
         participants = {}
-        temp = self.sensor_history["temp"][-1] if self.sensor_history["temp"] else None
-        hum = self.sensor_history["humidity"][-1] if self.sensor_history["humidity"] else None
-        gas = self.sensor_history["gas"][-1] if self.sensor_history["gas"] else None
+        temp = self.last_sensor_values["temp"]
+        hum = self.last_sensor_values["humidity"]
+        gas = self.last_sensor_values["gas"]
         if temp is not None:
             if temp >= self.settings["temp_danger_c"]:
                 participants["Temperature"] = "Danger"
@@ -2096,20 +2260,61 @@ class AirMonitorApp(QMainWindow):
         unit: str,
         message: str,
     ):
-        # Log immediately on transition or every 5 seconds during sustained breach
-        key = (sensor, severity)
-        now_sec = time.time()
-        if now_sec - self.last_alert_logged.get(key, 0.0) < 5.0:
-            return
-        self.last_alert_logged[key] = now_sec
-        self.db.insert_alert(ts, sensor, severity, value, threshold, unit, message)
-        self._append_terminal_log(
-            f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [{severity}] {sensor}: {message}"
-        )
+        self.alerts_seen_this_packet.add(sensor)
+        severity_rank = {"WARNING": 1, "DANGER": 2}
+        if sensor in self.cleared_active_warning_sensors:
+            if severity_rank[severity] <= severity_rank["WARNING"]:
+                return
+            self.cleared_active_warning_sensors.discard(sensor)
+        active = self.active_alert_episodes.get(sensor)
+        if active is None:
+            alert_id = self.db.insert_alert(
+                ts, sensor, severity, value, threshold, unit, message, active=True
+            )
+            self.active_alert_episodes[sensor] = {
+                "id": alert_id,
+                "severity": severity,
+                "threshold": threshold,
+                "unit": unit,
+            }
+            self._append_terminal_log(
+                f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [{severity}] {sensor}: {message}"
+            )
+        else:
+            effective_severity = max(
+                (active["severity"], severity), key=severity_rank.get
+            )
+            if severity_rank[severity] > severity_rank[active["severity"]]:
+                active["severity"] = severity
+                active["threshold"] = threshold
+                active["unit"] = unit
+                self._append_terminal_log(
+                    f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [{severity}] "
+                    f"{sensor}: breach severity increased"
+                )
+            self.db.update_alert_episode(
+                active["id"], ts, effective_severity, value, active["threshold"],
+                active["unit"], message,
+            )
+
         if self.pages.currentIndex() == 3:
             self._refresh_alerts_page()
 
+    def _finish_alert_cycle(self, ts: datetime):
+        closed = False
+        for sensor in tuple(self.cleared_active_warning_sensors):
+            if sensor not in self.alerts_seen_this_packet:
+                self.cleared_active_warning_sensors.remove(sensor)
+        for sensor, episode in tuple(self.active_alert_episodes.items()):
+            if sensor not in self.alerts_seen_this_packet:
+                self.db.close_alert_episode(episode["id"], ts)
+                del self.active_alert_episodes[sensor]
+                closed = True
+        if closed and self.pages.currentIndex() == 3:
+            self._refresh_alerts_page()
+
     def _on_watchdog_tick(self):
+        self._evaluate_stale_sensor(datetime.now())
         if self.device_online and (time.time() - self.last_packet_time > OFFLINE_TIMEOUT_SEC):
             self._set_online_state(False, "OFFLINE (Timeout)")
             self.chart_gas.push_value(None)
@@ -2415,12 +2620,118 @@ class AirMonitorApp(QMainWindow):
             return
         QMessageBox.information(self, "Export complete", f"Timeline graphs exported to:\n{path}")
 
+    def _export_all_alerts_pdf(self):
+        summary_rows, alert_rows = self.db.get_alerts_and_summary(limit=None)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export all threshold alerts", "air_quality_threshold_alerts.pdf",
+            "PDF files (*.pdf)",
+        )
+        if not path:
+            return
+        path = self._ensure_pdf_suffix(path)
+        warning_count = sum(
+            int(row["cnt"]) for row in summary_rows if row["severity"] == "WARNING"
+        )
+        danger_count = sum(
+            int(row["cnt"]) for row in summary_rows if row["severity"] == "DANGER"
+        )
+        sensor_counts = {}
+        for row in summary_rows:
+            sensor_counts[row["sensor"]] = sensor_counts.get(row["sensor"], 0) + int(row["cnt"])
+        sensor_summary = ", ".join(
+            f"{sensor}: {count}" for sensor, count in sorted(sensor_counts.items())
+        ) or "No recorded alerts"
+
+        try:
+            writer = QPdfWriter(path)
+            writer.setResolution(96)
+            writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+            writer.setPageOrientation(QPageLayout.Orientation.Portrait)
+            painter = QPainter(writer)
+            if not painter.isActive():
+                raise OSError("Could not initialize the PDF painter.")
+            page_width, page_height = writer.width(), writer.height()
+            margin = 42
+            text_width = page_width - 2 * margin
+            title_font = QFont("Sans Serif", 15, QFont.Weight.Bold)
+            summary_font = QFont("Sans Serif", 9)
+            body_font = QFont("Sans Serif", 9)
+
+            def draw_header(page_number, first_page):
+                painter.setPen(QColor("#0F172A"))
+                painter.setFont(title_font)
+                painter.drawText(margin, 36, "Air Quality - Threshold Breach Episodes")
+                painter.setFont(summary_font)
+                if first_page:
+                    summary_lines = [
+                        f"Total breach episodes: {len(alert_rows)}  |  Warnings: {warning_count}  |  Dangers: {danger_count}",
+                        f"By sensor: {sensor_summary}",
+                        f"Repeated legacy records within {ALERT_EPISODE_GAP_SEC}s are grouped into one episode. "
+                        "Sample count shows readings in each episode.",
+                    ]
+                else:
+                    summary_lines = [f"Continued report  |  Page {page_number}"]
+                y = 57
+                for line in summary_lines:
+                    painter.drawText(QRect(margin, y, text_width, 28),
+                                     Qt.TextFlag.TextWordWrap, line)
+                    y += 24
+                painter.setPen(QColor("#94A3B8"))
+                painter.drawLine(margin, y, page_width - margin, y)
+                painter.setPen(QColor("#0F172A"))
+                return y + 14
+
+            page_number = 1
+            y = draw_header(page_number, True)
+            painter.setFont(body_font)
+            metrics = painter.fontMetrics()
+            for record in alert_rows:
+                end_ts = record["end_ts"] or record["ts_iso"]
+                text = (
+                    f"#{record['id']}  {record['sensor']}  |  {record['severity']}  |  "
+                    f"{record['ts_iso']} to {end_ts}  |  Samples: {record['sample_count']}\n"
+                    f"Value: {record['value']:.2f} {record['unit']}  |  "
+                    f"Threshold: {record['threshold']:.2f} {record['unit']}\n"
+                    f"{record['message']}"
+                )
+                bounds = metrics.boundingRect(
+                    QRect(margin, 0, text_width, page_height),
+                    Qt.TextFlag.TextWordWrap,
+                    text,
+                )
+                block_height = max(48, bounds.height() + 10)
+                if y + block_height > page_height - margin:
+                    writer.newPage()
+                    page_number += 1
+                    y = draw_header(page_number, False)
+                    painter.setFont(body_font)
+                painter.setPen(
+                    QColor("#EF4444") if record["severity"] == "DANGER"
+                    else QColor("#B45309")
+                )
+                painter.drawText(
+                    QRect(margin, y, text_width, block_height),
+                    Qt.TextFlag.TextWordWrap,
+                    text,
+                )
+                y += block_height + 6
+                painter.setPen(QColor("#CBD5E1"))
+                painter.drawLine(margin, y - 3, page_width - margin, y - 3)
+                y += 4
+            painter.end()
+        except (OSError, RuntimeError, ValueError) as exc:
+            QMessageBox.critical(self, "PDF export failed", str(exc))
+            return
+        QMessageBox.information(
+            self, "Export complete", f"All threshold alerts exported to:\n{path}"
+        )
+
     def _refresh_alerts_page(self):
-        summary_rows, alert_rows = self.db.get_alerts_and_summary(limit=250)
+        summary_rows, alert_rows = self.db.get_alerts_and_summary(limit=None)
 
         total_warn = 0
         total_danger = 0
-        sensor_counts = {"MQ-135 Gas": 0, "DHT22 Temp": 0, "DHT22 Humidity": 0}
+        sensor_counts = {}
 
         for r in summary_rows:
             sev = r["severity"]
@@ -2429,15 +2740,14 @@ class AirMonitorApp(QMainWindow):
                 total_warn += cnt
             elif sev == "DANGER":
                 total_danger += cnt
-            if r["sensor"] in sensor_counts:
-                sensor_counts[r["sensor"]] += cnt
+            sensor_counts[r["sensor"]] = sensor_counts.get(r["sensor"], 0) + cnt
 
         self._set_kpi_value(self.sum_total_card, str(total_warn + total_danger), "#38BDF8")
         self._set_kpi_value(self.sum_warn_card, str(total_warn), "#F59E0B")
         self._set_kpi_value(self.sum_danger_card, str(total_danger), "#EF4444")
         self._set_kpi_value(
             self.sum_breakdown_card,
-            f"Gas: {sensor_counts['MQ-135 Gas']} | Temp: {sensor_counts['DHT22 Temp']} | Hum: {sensor_counts['DHT22 Humidity']}",
+            " | ".join(f"{sensor}: {count}" for sensor, count in sorted(sensor_counts.items())),
             "#E2E8F0",
         )
 
@@ -2446,13 +2756,16 @@ class AirMonitorApp(QMainWindow):
             sev = r["severity"]
             sev_color = QColor("#EF4444") if sev == "DANGER" else QColor("#F59E0B")
 
+            end_ts = r["end_ts"]
+            interval = r["ts_iso"] if end_ts == r["ts_iso"] else f"{r['ts_iso']} → {end_ts}"
             items = [
                 QTableWidgetItem(r["ts_iso"]),
                 QTableWidgetItem(r["sensor"]),
                 QTableWidgetItem(sev),
                 QTableWidgetItem(f"{r['value']:.2f} {r['unit']}"),
                 QTableWidgetItem(f"{r['threshold']:.2f} {r['unit']}"),
-                QTableWidgetItem(r["message"]),
+                QTableWidgetItem(str(r["sample_count"])),
+                QTableWidgetItem(f"{interval} | {r['message']}"),
             ]
             items[2].setForeground(sev_color)
             font = items[2].font()
@@ -2461,6 +2774,29 @@ class AirMonitorApp(QMainWindow):
 
             for col_idx, item in enumerate(items):
                 self.alerts_table.setItem(row_idx, col_idx, item)
+
+    def _clear_warning_alerts(self):
+        answer = QMessageBox.question(
+            self,
+            "Clear warning alerts",
+            "Delete all WARNING breach episodes? DANGER episodes will be kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        active_warnings = [
+            sensor for sensor, episode in self.active_alert_episodes.items()
+            if episode["severity"] == "WARNING"
+        ]
+        deleted = self.db.clear_warning_alerts()
+        for sensor in active_warnings:
+            self.active_alert_episodes.pop(sensor, None)
+            self.cleared_active_warning_sensors.add(sensor)
+        self._refresh_alerts_page()
+        QMessageBox.information(
+            self, "Warnings cleared", f"Deleted {deleted} warning breach episode(s)."
+        )
 
     def _append_terminal_log(self, line: str):
         self.terminal_box.appendPlainText(line)
